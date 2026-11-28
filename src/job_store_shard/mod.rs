@@ -29,8 +29,11 @@ pub use listing_index_backfill::{
 };
 
 pub use counters::{
-    JobStatusTruth, ReconcileSummary, ShardCounters, TenantRequesterRecountStats,
-    TenantStatusCounterScanRange, counter_merge_operator,
+    BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND, BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
+    BACKGROUND_ACTION_QUEUE_SIZE_BUCKET, BACKGROUND_ACTION_RUNNING_SIZE_BUCKET,
+    BACKGROUND_ACTION_ZERO_RETENTION_MS, BackgroundActionQueueSeries, JobStatusTruth,
+    ReconcileSummary, ShardCounters, TenantRequesterRecountStats, TenantStatusCounterScanRange,
+    counter_merge_operator,
 };
 pub use expedite::JobNotExpediteableError;
 pub use import::JobNotReimportableError;
@@ -311,10 +314,15 @@ pub struct JobStoreShard {
     range: ShardRange,
     /// Metrics recorder for SlateDB, passed to DbBuilder and used for stats collection.
     slatedb_metrics_recorder: Arc<DefaultMetricsRecorder>,
-    /// Sparse in-memory counters for background action queue metrics.
-    /// Keyed by `(tenant, task_group, status_bucket, queue_kind, queue)`.
+    /// In-memory counters behind the `silo_background_actions_*` gauges: one
+    /// entry per queue that holds jobs, plus drained queues still inside their
+    /// zero retention.
     pub(crate) background_action_queue_counts:
-        DashMap<(String, String, String, String, String), i64>,
+        DashMap<counters::BackgroundActionQueueKey, counters::BackgroundActionQueueCount>,
+    /// Drained background action counters in the order they drained, so
+    /// expired zero entries are dropped without scanning every counter.
+    pub(crate) background_action_drained:
+        std::sync::Mutex<std::collections::VecDeque<(i64, counters::BackgroundActionQueueKey)>>,
     /// TTL (seconds) applied to Succeeded jobs' associated records. `None`
     /// disables the feature for successful jobs.
     pub(crate) completed_job_expire_s: Option<u64>,
@@ -761,6 +769,7 @@ impl JobStoreShard {
             range: range.clone(),
             slatedb_metrics_recorder,
             background_action_queue_counts: DashMap::new(),
+            background_action_drained: std::sync::Mutex::new(std::collections::VecDeque::new()),
             completed_job_expire_s,
             terminal_job_expire_s,
             count_from_status_counters,
@@ -808,7 +817,7 @@ impl JobStoreShard {
         // of JOB_INFO per scheduled/running job, so it is O(jobs) and can take a
         // very long time on large shards (tens of millions of jobs). Its only
         // consumer is the Prometheus background-action queue gauge
-        // (`snapshot_background_action_queue_counters`), so blocking the shard
+        // (`for_each_background_action_queue_series`), so blocking the shard
         // from serving on it is unnecessary — the gauge simply reports an empty
         // shard until the spawned rebuild completes.
         shard.spawn_background_action_queue_counter_rebuild(range.clone());

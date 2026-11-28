@@ -21,6 +21,8 @@ Metrics are available at the `/metrics` endpoint:
 curl http://localhost:9090/metrics
 ```
 
+Responses are gzip-compressed for clients that send `Accept-Encoding: gzip`, as Prometheus scrapers do. Pass `--compressed` to `curl` to ask for it.
+
 ## Available Metrics
 
 ### Job Lifecycle Metrics
@@ -43,6 +45,21 @@ These metrics track jobs as they flow through the system.
 - Track `is_retry=true` in `silo_job_attempts_total` to monitor retry rates
 - `silo_job_attempt_reads_total{source="scan"}` counts the attempt reads that opened a SlateDB scan: `GetJob`, `GetJobResult` or restart on a job whose status record carries no attempt number; a read of all the attempts of a job with more than 32, which includes a terminal outcome reported for an attempt above 33; and every reimport that lands a job in a terminal status. It should be a small fraction of `source="keys"`
 - `silo_job_attempt_bound_regressions_total` should stay at 0. Attempt rows are read by key up to the attempt number in the job's status record, and every status write keeps that number at or above the stored one. A count means a write tried to lower it, which happens when a task for an attempt below the job's highest is dispatched; the job is named in a warning log, and its attempts stay readable because the stored number is kept
+
+### Background Action Metrics
+
+These gauges report how many background action jobs each queue holds. A job counts toward a queue when its metadata names one: `metadata["queue"]` gives an `explicit` series under that name, and `metadata["platformConcurrencyQueue"]` gives an `implicit` series under that name. A job carrying both counts toward both series.
+
+| Metric | Type | Labels | Description |
+|--------|------|--------|-------------|
+| `silo_background_actions_queue_size` | Gauge | `shard`, `tenant`, `task_group`, `queue`, `queue_kind` | Jobs in the queue that are waiting or scheduled to run |
+| `silo_background_actions_running_size` | Gauge | `shard`, `tenant`, `task_group`, `queue`, `queue_kind` | Jobs in the queue that are running |
+
+**Key insights:**
+- There is one series per queue that holds jobs, so a tenant with many queues adds that many series. A drained queue reports `0` for 5 minutes, then its series is dropped.
+- Per `(tenant, task_group)`, `sum(implicit) - sum(explicit)` is the number of jobs that carry no user-named queue.
+- Each shard keeps these counts in memory, and `/metrics` writes the series straight from them when it is requested. Their cost is paid per request and grows with the number of series; nothing is recomputed between requests. A node reports only the shards it currently owns: when a shard moves to another node, its series leave the old node's endpoint and the new owner reports them.
+- The counts are rebuilt from the shard's job rows in the background after the shard opens. Until the rebuild finishes, the shard reports no series.
 
 ### Lease Metrics
 

@@ -14,16 +14,18 @@
 //! counter keys from conflict detection, since these global shard-level keys would otherwise
 //! cause excessive transaction conflicts under concurrent load.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
+
+use dashmap::mapref::entry::Entry;
 
 use slatedb::bytes::Bytes;
 use slatedb::{IsolationLevel, MergeOperator, MergeOperatorError};
 
 use crate::codec::decode_job_status_owned;
 use crate::job::{JobStatusKind, JobView};
-use crate::job_store_shard::helpers::WriteBatcher;
+use crate::job_store_shard::helpers::{WriteBatcher, now_epoch_ms};
 use crate::job_store_shard::{JobStoreShard, JobStoreShardError};
 use crate::keys::{
     concurrency_request_prefix, concurrency_requester_counter_key,
@@ -43,17 +45,17 @@ pub struct ShardCounters {
     pub completed_jobs: i64,
 }
 
-pub(crate) const BACKGROUND_ACTION_QUEUE_SIZE_BUCKET: &str = "queue_size";
-pub(crate) const BACKGROUND_ACTION_RUNNING_SIZE_BUCKET: &str = "running_size";
+pub const BACKGROUND_ACTION_QUEUE_SIZE_BUCKET: &str = "queue_size";
+pub const BACKGROUND_ACTION_RUNNING_SIZE_BUCKET: &str = "running_size";
 /// A job tagged with a user-provided `metadata["queue"]` value emits an
 /// `explicit` series under that queue name.
-pub(crate) const BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND: &str = "explicit";
+pub const BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND: &str = "explicit";
 /// A job tagged with `metadata["platformConcurrencyQueue"]` (set by the
 /// platform regardless of whether the developer also passed a user queue)
 /// emits an `implicit` series under that platform queue name. Computing
 /// `sum(implicit) - sum(explicit)` per `(tenant, task_group)` recovers the
 /// "no user-specified queue" count without us synthesising it server-side.
-pub(crate) const BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND: &str = "implicit";
+pub const BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND: &str = "implicit";
 
 /// Stored queue counter row for background action metrics.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +66,64 @@ pub struct BackgroundActionQueueCounter {
     pub queue_kind: String,
     pub queue: String,
     pub count: i64,
+}
+
+/// How long a drained background action queue keeps reporting `0` before its
+/// series leaves `/metrics`.
+pub const BACKGROUND_ACTION_ZERO_RETENTION_MS: i64 = 5 * 60 * 1000;
+
+/// Key of one in-memory background action queue counter:
+/// `(tenant, task_group, status_bucket, queue_kind, queue)`.
+pub(crate) type BackgroundActionQueueKey = (String, String, &'static str, &'static str, String);
+
+/// Value of one in-memory background action queue counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BackgroundActionQueueCount {
+    /// The queue holds this many jobs (always > 0).
+    Live(i64),
+    /// The queue's count reached zero at `at_ms`.
+    Drained { at_ms: i64 },
+}
+
+impl BackgroundActionQueueCount {
+    fn live_count(self) -> i64 {
+        match self {
+            BackgroundActionQueueCount::Live(count) => count,
+            BackgroundActionQueueCount::Drained { .. } => 0,
+        }
+    }
+}
+
+/// One series of the `silo_background_actions_*` gauges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BackgroundActionQueueSeries<'a> {
+    pub tenant: &'a str,
+    pub task_group: &'a str,
+    /// [`BACKGROUND_ACTION_QUEUE_SIZE_BUCKET`] or [`BACKGROUND_ACTION_RUNNING_SIZE_BUCKET`].
+    pub status_bucket: &'static str,
+    /// [`BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND`] or [`BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND`].
+    pub queue_kind: &'static str,
+    pub queue: &'a str,
+    pub value: u64,
+}
+
+/// Pop the drained entries at the front of `drained` whose zero retention has
+/// passed at `now_ms`.
+fn pop_expired_drained(
+    drained: &mut VecDeque<(i64, BackgroundActionQueueKey)>,
+    now_ms: i64,
+) -> Vec<(i64, BackgroundActionQueueKey)> {
+    let cutoff_ms = now_ms.saturating_sub(BACKGROUND_ACTION_ZERO_RETENTION_MS);
+    let mut expired = Vec::new();
+    while drained
+        .front()
+        .is_some_and(|(at_ms, _)| *at_ms <= cutoff_ms)
+    {
+        if let Some(entry) = drained.pop_front() {
+            expired.push(entry);
+        }
+    }
+    expired
 }
 
 #[derive(Debug, Clone)]
@@ -394,57 +454,144 @@ impl JobStoreShard {
         &self,
         tenant: &str,
         task_group: &str,
-        status_bucket: &str,
-        queue_kind: &str,
+        status_bucket: &'static str,
+        queue_kind: &'static str,
         queue: &str,
         delta: i64,
     ) {
-        let key = (
+        let key: BackgroundActionQueueKey = (
             tenant.to_string(),
             task_group.to_string(),
-            status_bucket.to_string(),
-            queue_kind.to_string(),
+            status_bucket,
+            queue_kind,
             queue.to_string(),
         );
-        let mut entry = self
-            .background_action_queue_counts
-            .entry(key.clone())
-            .or_insert(0);
-        *entry = entry.saturating_add(delta);
-        if *entry <= 0 {
-            drop(entry);
-            self.background_action_queue_counts
-                .remove_if(&key, |_, value| *value <= 0);
+        let drained = match self.background_action_queue_counts.entry(key) {
+            Entry::Occupied(mut entry) => {
+                let next = entry.get().live_count().saturating_add(delta);
+                if next > 0 {
+                    entry.insert(BackgroundActionQueueCount::Live(next));
+                    None
+                } else if matches!(entry.get(), BackgroundActionQueueCount::Drained { .. }) {
+                    None
+                } else {
+                    let at_ms = now_epoch_ms();
+                    entry.insert(BackgroundActionQueueCount::Drained { at_ms });
+                    Some((at_ms, entry.key().clone()))
+                }
+            }
+            Entry::Vacant(entry) => {
+                if delta > 0 {
+                    entry.insert(BackgroundActionQueueCount::Live(delta));
+                }
+                None
+            }
+        };
+        // The map entry's lock is released before the drained queue's lock is
+        // taken, so the two locks are never held together.
+        if let Some((at_ms, key)) = drained {
+            self.note_background_action_queue_drained(at_ms, key);
         }
     }
 
-    /// Snapshot sparse in-memory background action queue counters for this shard.
+    /// Record that `key` drained at `at_ms`, and drop the drained counters
+    /// whose zero retention has passed.
+    fn note_background_action_queue_drained(&self, at_ms: i64, key: BackgroundActionQueueKey) {
+        let expired = {
+            let mut drained = self
+                .background_action_drained
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            drained.push_back((at_ms, key));
+            pop_expired_drained(&mut drained, at_ms)
+        };
+        self.remove_expired_background_action_counters(expired);
+    }
+
+    fn purge_expired_background_action_counters(&self, now_ms: i64) {
+        let expired = {
+            let mut drained = self
+                .background_action_drained
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            pop_expired_drained(&mut drained, now_ms)
+        };
+        self.remove_expired_background_action_counters(expired);
+    }
+
+    fn remove_expired_background_action_counters(
+        &self,
+        expired: Vec<(i64, BackgroundActionQueueKey)>,
+    ) {
+        for (at_ms, key) in expired {
+            // A counter that refilled, or drained again later, keeps its entry.
+            self.background_action_queue_counts
+                .remove_if(&key, |_, count| {
+                    *count == BackgroundActionQueueCount::Drained { at_ms }
+                });
+        }
+    }
+
+    /// Snapshot the background action queue counters for this shard that
+    /// currently hold jobs.
     ///
-    /// Entries with count <= 0 are excluded; the in-memory map drops them as
-    /// soon as the count hits zero so the snapshot is naturally sparse. The
-    /// metric layer emits one Prometheus series per surviving entry, tagged
-    /// with the entry's `queue_kind` (`explicit` for user-named queues,
-    /// `implicit` for the platform queue). Dashboards reconstruct the
+    /// Each counter is tagged with its `queue_kind` (`explicit` for user-named
+    /// queues, `implicit` for the platform queue). Dashboards reconstruct the
     /// "actions without a user-named queue" total as
     /// `sum(implicit) - sum(explicit)` per `(tenant, task_group)`.
     pub fn snapshot_background_action_queue_counters(&self) -> Vec<BackgroundActionQueueCounter> {
         let mut results = Vec::new();
         for entry in self.background_action_queue_counts.iter() {
-            let count = *entry.value();
-            if count <= 0 {
+            let BackgroundActionQueueCount::Live(count) = *entry.value() else {
                 continue;
-            }
+            };
             let (tenant, task_group, status_bucket, queue_kind, queue) = entry.key();
             results.push(BackgroundActionQueueCounter {
                 tenant: tenant.clone(),
                 task_group: task_group.clone(),
-                status_bucket: status_bucket.clone(),
-                queue_kind: queue_kind.clone(),
+                status_bucket: status_bucket.to_string(),
+                queue_kind: queue_kind.to_string(),
                 queue: queue.clone(),
                 count,
             });
         }
         results
+    }
+
+    /// Call `f` with every background action gauge series this shard exports
+    /// at `now_ms`: each queue that holds jobs, and each queue that drained
+    /// less than [`BACKGROUND_ACTION_ZERO_RETENTION_MS`] ago with a value of
+    /// `0`. Drained counters past their retention are dropped first.
+    pub fn for_each_background_action_queue_series(
+        &self,
+        now_ms: i64,
+        mut f: impl FnMut(BackgroundActionQueueSeries<'_>),
+    ) {
+        self.purge_expired_background_action_counters(now_ms);
+        let cutoff_ms = now_ms.saturating_sub(BACKGROUND_ACTION_ZERO_RETENTION_MS);
+        for entry in self.background_action_queue_counts.iter() {
+            let value = match *entry.value() {
+                BackgroundActionQueueCount::Live(count) => u64::try_from(count).unwrap_or(0),
+                BackgroundActionQueueCount::Drained { at_ms } if at_ms > cutoff_ms => 0,
+                BackgroundActionQueueCount::Drained { .. } => continue,
+            };
+            let (tenant, task_group, status_bucket, queue_kind, queue) = entry.key();
+            f(BackgroundActionQueueSeries {
+                tenant,
+                task_group,
+                status_bucket,
+                queue_kind,
+                queue,
+                value,
+            });
+        }
+    }
+
+    /// Number of background action queue counters this shard holds in memory:
+    /// queues that hold jobs plus drained queues still inside their zero
+    /// retention.
+    pub fn background_action_queue_counter_entries(&self) -> usize {
+        self.background_action_queue_counts.len()
     }
 
     /// Scan all tenant status counters for this shard.
@@ -1021,6 +1168,10 @@ impl JobStoreShard {
         range: &ShardRange,
     ) -> Result<(), JobStoreShardError> {
         self.background_action_queue_counts.clear();
+        self.background_action_drained
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
 
         let status_prefix = vec![prefix::JOB_STATUS];
         let status_end = end_bound(&status_prefix);

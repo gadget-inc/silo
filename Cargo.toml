@@ -87,7 +87,7 @@ axum = "0.7"
 askama = "0.12"
 askama_axum = "0.4"
 tower = "0.4"
-tower-http = { version = "0.5", features = ["fs"] }
+tower-http = { version = "0.5", features = ["compression-gzip", "fs"] }
 rand = "0.9"
 datafusion-sql = { version = "50", optional = true }
 hostname = "0.4"
