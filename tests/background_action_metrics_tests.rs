@@ -26,6 +26,16 @@ async fn enqueue_background_action(
     user_queue: Option<&str>,
     platform_queue: &str,
 ) -> String {
+    enqueue_background_action_in(shard, tenant, user_queue, platform_queue, "default").await
+}
+
+async fn enqueue_background_action_in(
+    shard: &JobStoreShard,
+    tenant: &str,
+    user_queue: Option<&str>,
+    platform_queue: &str,
+    task_group: &str,
+) -> String {
     let mut metadata = vec![(
         "platformConcurrencyQueue".to_string(),
         platform_queue.to_string(),
@@ -43,7 +53,7 @@ async fn enqueue_background_action(
             msgpack_payload(&serde_json::json!({"test": "background action metrics"})),
             vec![],
             Some(metadata),
-            "default",
+            task_group,
         )
         .await
         .expect("enqueue")
@@ -67,14 +77,22 @@ fn samples(text: &str) -> BTreeMap<String, u64> {
 }
 
 fn series(metric: &str, tenant: &str, queue: &str, kind: &str) -> String {
+    series_in(metric, tenant, "default", queue, kind)
+}
+
+fn series_in(metric: &str, tenant: &str, task_group: &str, queue: &str, kind: &str) -> String {
     format!(
-        "{metric}{{shard=\"s1\",tenant=\"{tenant}\",task_group=\"default\",queue=\"{queue}\",queue_kind=\"{kind}\"}}"
+        "{metric}{{shard=\"s1\",tenant=\"{tenant}\",task_group=\"{task_group}\",queue=\"{queue}\",queue_kind=\"{kind}\"}}"
     )
 }
 
 fn overflow_series(metric: &str, tenant: &str, kind: &str) -> String {
+    overflow_series_in(metric, tenant, "default", kind)
+}
+
+fn overflow_series_in(metric: &str, tenant: &str, task_group: &str, kind: &str) -> String {
     format!(
-        "{metric}{{shard=\"s1\",tenant=\"{tenant}\",task_group=\"default\",queue=\"{BACKGROUND_ACTION_OVERFLOW_QUEUE}\",queue_kind=\"{kind}\",queue_overflow=\"true\"}}"
+        "{metric}{{shard=\"s1\",tenant=\"{tenant}\",task_group=\"{task_group}\",queue=\"{BACKGROUND_ACTION_OVERFLOW_QUEUE}\",queue_kind=\"{kind}\",queue_overflow=\"true\"}}"
     )
 }
 
@@ -369,5 +387,66 @@ async fn overflow_series_are_per_queue_kind_and_marked() {
             2,
             "{text}"
         );
+    });
+}
+
+#[silo::test]
+async fn queues_are_ranked_by_their_total_across_task_groups() {
+    with_timeout!(60000, {
+        let (_tmp, shard) = open_temp_shard().await;
+        let tenant = "env-task-groups";
+        let small_queues = 60;
+        for i in 0..small_queues {
+            let queue = format!("q-{i:02}");
+            enqueue_background_action_in(&shard, tenant, Some(&queue), "platform-q", "default")
+                .await;
+        }
+        // `zz-split` holds one job in `default`, which alone would rank it last
+        // there, and three in `high`. Its total of four ranks it first.
+        enqueue_background_action_in(&shard, tenant, Some("zz-split"), "platform-q", "default")
+            .await;
+        for _ in 0..3 {
+            enqueue_background_action_in(&shard, tenant, Some("zz-split"), "platform-q", "high")
+                .await;
+        }
+
+        let text = render(&shard, now_ms());
+        let kept_small = BACKGROUND_ACTION_QUEUE_SERIES_LIMIT - 1;
+        let mut expected = BTreeMap::from([
+            // Exported in every task group it has jobs in.
+            (
+                series_in(QUEUE_SIZE, tenant, "default", "zz-split", "explicit"),
+                1,
+            ),
+            (
+                series_in(QUEUE_SIZE, tenant, "high", "zz-split", "explicit"),
+                3,
+            ),
+            (
+                overflow_series_in(QUEUE_SIZE, tenant, "default", "explicit"),
+                (small_queues - kept_small) as u64,
+            ),
+            (
+                series_in(QUEUE_SIZE, tenant, "default", "platform-q", "implicit"),
+                small_queues as u64 + 1,
+            ),
+            (
+                series_in(QUEUE_SIZE, tenant, "high", "platform-q", "implicit"),
+                3,
+            ),
+        ]);
+        for i in 0..kept_small {
+            expected.insert(
+                series_in(
+                    QUEUE_SIZE,
+                    tenant,
+                    "default",
+                    &format!("q-{i:02}"),
+                    "explicit",
+                ),
+                1,
+            );
+        }
+        assert_eq!(samples(&text), expected, "{text}");
     });
 }
