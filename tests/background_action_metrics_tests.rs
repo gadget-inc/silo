@@ -65,15 +65,22 @@ fn render(shard: &Arc<JobStoreShard>, now_ms: i64) -> String {
     String::from_utf8(out).expect("metrics text is utf-8")
 }
 
-/// Sample lines of `text` keyed by everything before the value.
+/// Sample lines of `text` keyed by everything before the value. Panics if a
+/// series appears twice.
 fn samples(text: &str) -> BTreeMap<String, u64> {
-    text.lines()
+    let mut samples = BTreeMap::new();
+    for line in text
+        .lines()
         .filter(|line| !line.starts_with('#') && !line.is_empty())
-        .map(|line| {
-            let (series, value) = line.rsplit_once(' ').expect("sample has a value");
-            (series.to_string(), value.parse().expect("integer value"))
-        })
-        .collect()
+    {
+        let (series, value) = line.rsplit_once(' ').expect("sample has a value");
+        let previous = samples.insert(series.to_string(), value.parse().expect("integer value"));
+        assert!(
+            previous.is_none(),
+            "series {series} appears twice in:\n{text}"
+        );
+    }
+    samples
 }
 
 fn series(metric: &str, tenant: &str, queue: &str, kind: &str) -> String {
@@ -445,6 +452,66 @@ async fn queues_are_ranked_by_their_total_across_task_groups() {
                     "explicit",
                 ),
                 1,
+            );
+        }
+        assert_eq!(samples(&text), expected, "{text}");
+    });
+}
+
+#[silo::test]
+async fn overflow_is_summed_per_task_group() {
+    with_timeout!(60000, {
+        let (_tmp, shard) = open_temp_shard().await;
+        let tenant = "env-overflow-task-groups";
+        for i in 0..BACKGROUND_ACTION_QUEUE_SERIES_LIMIT {
+            let queue = format!("kept-{i:02}");
+            for _ in 0..2 {
+                enqueue_background_action_in(&shard, tenant, Some(&queue), "platform-q", "default")
+                    .await;
+            }
+        }
+        let folded_in_default = 5;
+        for i in 0..folded_in_default {
+            let queue = format!("folded-default-{i}");
+            enqueue_background_action_in(&shard, tenant, Some(&queue), "platform-q", "default")
+                .await;
+        }
+        let folded_in_high = 3;
+        for i in 0..folded_in_high {
+            let queue = format!("folded-high-{i}");
+            enqueue_background_action_in(&shard, tenant, Some(&queue), "platform-q", "high").await;
+        }
+
+        let text = render(&shard, now_ms());
+        let kept_jobs = 2 * BACKGROUND_ACTION_QUEUE_SERIES_LIMIT as u64;
+        let mut expected = BTreeMap::from([
+            (
+                overflow_series_in(QUEUE_SIZE, tenant, "default", "explicit"),
+                folded_in_default,
+            ),
+            (
+                overflow_series_in(QUEUE_SIZE, tenant, "high", "explicit"),
+                folded_in_high,
+            ),
+            (
+                series_in(QUEUE_SIZE, tenant, "default", "platform-q", "implicit"),
+                kept_jobs + folded_in_default,
+            ),
+            (
+                series_in(QUEUE_SIZE, tenant, "high", "platform-q", "implicit"),
+                folded_in_high,
+            ),
+        ]);
+        for i in 0..BACKGROUND_ACTION_QUEUE_SERIES_LIMIT {
+            expected.insert(
+                series_in(
+                    QUEUE_SIZE,
+                    tenant,
+                    "default",
+                    &format!("kept-{i:02}"),
+                    "explicit",
+                ),
+                2,
             );
         }
         assert_eq!(samples(&text), expected, "{text}");
