@@ -1167,11 +1167,15 @@ impl JobStoreShard {
         &self,
         range: &ShardRange,
     ) -> Result<(), JobStoreShardError> {
-        self.background_action_queue_counts.clear();
+        // Drained entries are cleared before the counters: a drain recorded in
+        // between leaves an entry whose counter is gone, which expiry skips,
+        // whereas the other order could leave a drained counter with no entry
+        // to expire it.
         self.background_action_drained
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+        self.background_action_queue_counts.clear();
 
         let status_prefix = vec![prefix::JOB_STATUS];
         let status_end = end_bound(&status_prefix);

@@ -818,8 +818,8 @@ impl JobStoreShard {
         // very long time on large shards (tens of millions of jobs). Its only
         // consumer is the Prometheus background-action queue gauge
         // (`for_each_background_action_queue_series`), so blocking the shard
-        // from serving on it is unnecessary — the gauge simply reports an empty
-        // shard until the spawned rebuild completes.
+        // from serving on it is unnecessary — the gauge covers only jobs that
+        // changed status since the shard opened until the rebuild completes.
         shard.spawn_background_action_queue_counter_rebuild(range.clone());
 
         // Start the grant scanner after both ConcurrencyManager and TaskBrokerRegistry are ready,

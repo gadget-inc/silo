@@ -62,7 +62,7 @@ Each `(shard, tenant, task_group, queue_kind)` group exports at most 50 queues a
 - A drained queue reports `0` for 5 minutes, then its series is dropped. An overflow series disappears as soon as its group fits within the limit again.
 - Per `(tenant, task_group)`, `sum(implicit) - sum(explicit)` is the number of jobs that carry no user-named queue.
 - Each shard keeps these counts in memory, and `/metrics` writes the series straight from them when it is requested; nothing is recomputed between requests. Each request reads every counter once, and the response grows with the number of groups, not the number of queues. A node reports only the shards it currently owns: when a shard moves to another node, its series leave the old node's endpoint and the new owner reports them.
-- The counts are rebuilt from the shard's job rows in the background after the shard opens. Until the rebuild finishes, the shard reports no series.
+- The counts are rebuilt from the shard's job rows in the background after the shard opens. Until the rebuild finishes, a shard's series cover only the jobs that changed status since it opened, so they can read low.
 
 ### Lease Metrics
 
