@@ -72,6 +72,12 @@ pub struct BackgroundActionQueueCounter {
 /// series leaves `/metrics`.
 pub const BACKGROUND_ACTION_ZERO_RETENTION_MS: i64 = 5 * 60 * 1000;
 
+/// Most expired drained counters one drain removes. Each drain queues one
+/// entry, so this still clears a backlog, while the job request that drains a
+/// queue does a bounded amount of cleanup. A `/metrics` request removes every
+/// expired entry.
+const BACKGROUND_ACTION_DRAINED_REMOVALS_PER_DRAIN: usize = 64;
+
 /// Key of one in-memory background action queue counter:
 /// `(tenant, task_group, status_bucket, queue_kind, queue)`.
 pub(crate) type BackgroundActionQueueKey = (String, String, &'static str, &'static str, String);
@@ -107,17 +113,19 @@ pub struct BackgroundActionQueueSeries<'a> {
     pub value: u64,
 }
 
-/// Pop the drained entries at the front of `drained` whose zero retention has
-/// passed at `now_ms`.
+/// Pop up to `limit` drained entries at the front of `drained` whose zero
+/// retention has passed at `now_ms`.
 fn pop_expired_drained(
     drained: &mut VecDeque<(i64, BackgroundActionQueueKey)>,
     now_ms: i64,
+    limit: usize,
 ) -> Vec<(i64, BackgroundActionQueueKey)> {
     let cutoff_ms = now_ms.saturating_sub(BACKGROUND_ACTION_ZERO_RETENTION_MS);
     let mut expired = Vec::new();
-    while drained
-        .front()
-        .is_some_and(|(at_ms, _)| *at_ms <= cutoff_ms)
+    while expired.len() < limit
+        && drained
+            .front()
+            .is_some_and(|(at_ms, _)| *at_ms <= cutoff_ms)
     {
         if let Some(entry) = drained.pop_front() {
             expired.push(entry);
@@ -494,8 +502,9 @@ impl JobStoreShard {
         }
     }
 
-    /// Record that `key` drained at `at_ms`, and drop the drained counters
-    /// whose zero retention has passed.
+    /// Record that `key` drained at `at_ms`, and drop up to
+    /// [`BACKGROUND_ACTION_DRAINED_REMOVALS_PER_DRAIN`] drained counters whose
+    /// zero retention has passed.
     fn note_background_action_queue_drained(&self, at_ms: i64, key: BackgroundActionQueueKey) {
         let expired = {
             let mut drained = self
@@ -503,7 +512,11 @@ impl JobStoreShard {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             drained.push_back((at_ms, key));
-            pop_expired_drained(&mut drained, at_ms)
+            pop_expired_drained(
+                &mut drained,
+                at_ms,
+                BACKGROUND_ACTION_DRAINED_REMOVALS_PER_DRAIN,
+            )
         };
         self.remove_expired_background_action_counters(expired);
     }
@@ -514,7 +527,7 @@ impl JobStoreShard {
                 .background_action_drained
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            pop_expired_drained(&mut drained, now_ms)
+            pop_expired_drained(&mut drained, now_ms, usize::MAX)
         };
         self.remove_expired_background_action_counters(expired);
     }
