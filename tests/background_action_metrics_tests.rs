@@ -8,7 +8,10 @@ use axum::body::Body;
 use axum::http::{Request, header};
 use http_body_util::BodyExt;
 use silo::job_store_shard::{BACKGROUND_ACTION_ZERO_RETENTION_MS, JobStoreShard};
-use silo::metrics::{encode_background_action_metrics, metrics_router};
+use silo::metrics::{
+    BACKGROUND_ACTION_OVERFLOW_QUEUE, BACKGROUND_ACTION_QUEUE_SERIES_LIMIT,
+    encode_background_action_metrics, metrics_router,
+};
 use silo::shard_range::{ShardId, ShardRange};
 use tower::ServiceExt;
 
@@ -66,6 +69,12 @@ fn samples(text: &str) -> BTreeMap<String, u64> {
 fn series(metric: &str, tenant: &str, queue: &str, kind: &str) -> String {
     format!(
         "{metric}{{shard=\"s1\",tenant=\"{tenant}\",task_group=\"default\",queue=\"{queue}\",queue_kind=\"{kind}\"}}"
+    )
+}
+
+fn overflow_series(metric: &str, tenant: &str, kind: &str) -> String {
+    format!(
+        "{metric}{{shard=\"s1\",tenant=\"{tenant}\",task_group=\"default\",queue=\"{BACKGROUND_ACTION_OVERFLOW_QUEUE}\",queue_kind=\"{kind}\",queue_overflow=\"true\"}}"
     )
 }
 
@@ -152,14 +161,21 @@ async fn drained_one_job_queues_leave_memory_after_zero_retention() {
         }
         // One counter per user queue plus the shared platform queue.
         assert_eq!(shard.background_action_queue_counter_entries(), queues + 1);
-        assert_eq!(samples(&render(&shard, now_ms())).len(), queues + 1);
+        // The export is capped: the limit's worth of user queues, one overflow
+        // series for the rest, and the platform queue.
+        let live = samples(&render(&shard, now_ms()));
+        assert_eq!(live.len(), BACKGROUND_ACTION_QUEUE_SERIES_LIMIT + 2);
+        assert_eq!(
+            live.get(&overflow_series(QUEUE_SIZE, tenant, "explicit")),
+            Some(&((queues - BACKGROUND_ACTION_QUEUE_SERIES_LIMIT) as u64))
+        );
 
         for job_id in &job_ids {
             shard.cancel_job(tenant, job_id).await.expect("cancel");
         }
         let drained_at = now_ms();
         let zeros = samples(&render(&shard, drained_at));
-        assert_eq!(zeros.len(), queues + 1);
+        assert_eq!(zeros.len(), BACKGROUND_ACTION_QUEUE_SERIES_LIMIT + 2);
         assert!(zeros.values().all(|value| *value == 0), "{zeros:?}");
 
         // Past the zero retention the drained queues are neither exported nor
@@ -248,5 +264,110 @@ async fn metrics_endpoint_serves_shard_background_actions_gzipped() {
             .read_to_string(&mut decoded)
             .expect("gunzip");
         assert!(decoded.contains(&expected), "{decoded}");
+    });
+}
+
+#[silo::test]
+async fn background_action_metrics_export_largest_queues_and_sum_the_rest() {
+    with_timeout!(60000, {
+        let (_tmp, shard) = open_temp_shard().await;
+        let tenant = "env-capped";
+        for (queue, jobs) in [("big-a", 3), ("big-b", 2), ("big-c", 2)] {
+            for _ in 0..jobs {
+                enqueue_background_action(&shard, tenant, Some(queue), "platform-q").await;
+            }
+        }
+        let small_queues = 120;
+        for i in 0..small_queues {
+            let queue = format!("q-{i:03}");
+            enqueue_background_action(&shard, tenant, Some(&queue), "platform-q").await;
+        }
+
+        let text = render(&shard, now_ms());
+        // The three largest queues, then the one-job queues with the smallest
+        // names until the limit is reached; the rest fold into the overflow.
+        let kept_small = BACKGROUND_ACTION_QUEUE_SERIES_LIMIT - 3;
+        let mut expected = BTreeMap::from([
+            (series(QUEUE_SIZE, tenant, "big-a", "explicit"), 3),
+            (series(QUEUE_SIZE, tenant, "big-b", "explicit"), 2),
+            (series(QUEUE_SIZE, tenant, "big-c", "explicit"), 2),
+            (
+                overflow_series(QUEUE_SIZE, tenant, "explicit"),
+                (small_queues - kept_small) as u64,
+            ),
+            (
+                series(QUEUE_SIZE, tenant, "platform-q", "implicit"),
+                7 + small_queues as u64,
+            ),
+        ]);
+        for i in 0..kept_small {
+            expected.insert(
+                series(QUEUE_SIZE, tenant, &format!("q-{i:03}"), "explicit"),
+                1,
+            );
+        }
+        let exported = samples(&text);
+        assert_eq!(exported, expected, "{text}");
+
+        // The explicit series still add up to every job in a user queue.
+        let explicit_total: u64 = exported
+            .iter()
+            .filter(|(series, _)| series.contains("queue_kind=\"explicit\""))
+            .map(|(_, value)| value)
+            .sum();
+        assert_eq!(explicit_total, 7 + small_queues as u64);
+    });
+}
+
+#[silo::test]
+async fn overflow_series_are_per_queue_kind_and_marked() {
+    with_timeout!(60000, {
+        let (_tmp, shard) = open_temp_shard().await;
+        let tenant = "env-overflow-kinds";
+        let queues = 60;
+        for i in 0..queues {
+            let user_queue = format!("user-{i:02}");
+            let platform_queue = format!("platform-{i:02}");
+            enqueue_background_action(&shard, tenant, Some(&user_queue), &platform_queue).await;
+        }
+        // A user queue named like the overflow series stays a series of its own.
+        enqueue_background_action(
+            &shard,
+            tenant,
+            Some(BACKGROUND_ACTION_OVERFLOW_QUEUE),
+            "platform-60",
+        )
+        .await;
+
+        let text = render(&shard, now_ms());
+        let exported = samples(&text);
+        let limit = BACKGROUND_ACTION_QUEUE_SERIES_LIMIT;
+        assert_eq!(exported.len(), 2 * (limit + 1), "{text}");
+
+        // `<other queues>` sorts before `user-..`, so it keeps a slot.
+        assert_eq!(
+            exported.get(&series(
+                QUEUE_SIZE,
+                tenant,
+                BACKGROUND_ACTION_OVERFLOW_QUEUE,
+                "explicit"
+            )),
+            Some(&1)
+        );
+        assert_eq!(
+            exported.get(&overflow_series(QUEUE_SIZE, tenant, "explicit")),
+            Some(&((queues + 1 - limit) as u64))
+        );
+        assert_eq!(
+            exported.get(&overflow_series(QUEUE_SIZE, tenant, "implicit")),
+            Some(&((queues + 1 - limit) as u64))
+        );
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.contains("queue_overflow=\"true\""))
+                .count(),
+            2,
+            "{text}"
+        );
     });
 }

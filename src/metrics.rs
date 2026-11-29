@@ -22,7 +22,8 @@
 //! metrics.jobs_enqueued.with_label_values(&["0", "default"]).inc();
 //! ```
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
@@ -45,7 +46,8 @@ use tower_http::compression::{CompressionLayer, CompressionLevel};
 use crate::factory::ShardFactory;
 use crate::job_store_shard::helpers::now_epoch_ms;
 use crate::job_store_shard::{
-    BACKGROUND_ACTION_RUNNING_SIZE_BUCKET, BackgroundActionQueueSeries, JobStoreShard,
+    BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND, BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
+    BACKGROUND_ACTION_QUEUE_SIZE_BUCKET, BACKGROUND_ACTION_RUNNING_SIZE_BUCKET, JobStoreShard,
 };
 
 /// Default histogram buckets for request latencies (in seconds)
@@ -2590,16 +2592,30 @@ const BACKGROUND_ACTION_RUNNING_SIZE_METRIC: &str = "silo_background_actions_run
 const BACKGROUND_ACTION_RUNNING_SIZE_HELP: &str =
     "Number of Silo background action jobs currently running";
 
+/// Most queues a `(shard, tenant, task_group, queue_kind)` group exports as
+/// their own series in each background action gauge family. The group's other
+/// queues are summed into one overflow series.
+pub const BACKGROUND_ACTION_QUEUE_SERIES_LIMIT: usize = 50;
+
+/// `queue` label of a group's overflow series. The series also carries
+/// `queue_overflow="true"`, which no per-queue series has, so it cannot be
+/// mistaken for a queue that happens to share this name.
+pub const BACKGROUND_ACTION_OVERFLOW_QUEUE: &str = "<other queues>";
+
 /// Append the `silo_background_actions_queue_size` and
 /// `silo_background_actions_running_size` gauge families to `out` in
-/// Prometheus text format, one series per
-/// `(shard, tenant, task_group, queue, queue_kind)` that `shards` export at
-/// `now_ms`.
+/// Prometheus text format for the series `shards` export at `now_ms`.
+///
+/// Each `(shard, tenant, task_group, queue_kind)` group exports its
+/// [`BACKGROUND_ACTION_QUEUE_SERIES_LIMIT`] largest queues as their own series
+/// (ties go to the lexicographically smaller queue name) and, when it has more,
+/// one [`BACKGROUND_ACTION_OVERFLOW_QUEUE`] series holding the sum of the rest.
+/// The series of a group therefore always add up to the group's total, and the
+/// output size depends on the number of groups rather than queues.
 ///
 /// These families are written straight from each shard's in-memory counters
-/// when `/metrics` is requested instead of living in the registry: a tenant can
-/// hold hundreds of thousands of queues, and the registry would keep a second
-/// copy of every label set and rebuild all of them on each `gather`.
+/// when `/metrics` is requested instead of living in the registry, so nothing
+/// is recomputed between requests.
 pub fn encode_background_action_metrics(
     shards: &[(String, Arc<JobStoreShard>)],
     now_ms: i64,
@@ -2617,16 +2633,145 @@ pub fn encode_background_action_metrics(
         BACKGROUND_ACTION_RUNNING_SIZE_HELP,
     );
     for (shard_label, shard) in shards {
+        let mut tenants: HashMap<String, HashMap<String, QueueSeriesGroups>> = HashMap::new();
         shard.for_each_background_action_queue_series(now_ms, |series| {
-            let (buf, metric) = if series.status_bucket == BACKGROUND_ACTION_RUNNING_SIZE_BUCKET {
-                (&mut running, BACKGROUND_ACTION_RUNNING_SIZE_METRIC)
-            } else {
-                (&mut *out, BACKGROUND_ACTION_QUEUE_SIZE_METRIC)
+            if !tenants.contains_key(series.tenant) {
+                tenants.insert(series.tenant.to_string(), HashMap::new());
+            }
+            let Some(task_groups) = tenants.get_mut(series.tenant) else {
+                return;
             };
-            write_background_action_series(buf, metric, shard_label, &series);
+            if !task_groups.contains_key(series.task_group) {
+                task_groups.insert(series.task_group.to_string(), QueueSeriesGroups::default());
+            }
+            let Some(groups) = task_groups.get_mut(series.task_group) else {
+                return;
+            };
+            groups[bucket_index(series.status_bucket)][kind_index(series.queue_kind)]
+                .add(series.value, series.queue);
         });
+
+        for (tenant, task_groups) in &tenants {
+            for (task_group, groups) in task_groups {
+                for (bucket, kind_groups) in BUCKETS.iter().zip(groups) {
+                    let (buf, metric) = if *bucket == BACKGROUND_ACTION_RUNNING_SIZE_BUCKET {
+                        (&mut running, BACKGROUND_ACTION_RUNNING_SIZE_METRIC)
+                    } else {
+                        (&mut *out, BACKGROUND_ACTION_QUEUE_SIZE_METRIC)
+                    };
+                    for (queue_kind, group) in QUEUE_KINDS.iter().zip(kind_groups) {
+                        let labels = SeriesLabels {
+                            shard: shard_label,
+                            tenant,
+                            task_group,
+                            queue_kind,
+                        };
+                        group.write(buf, metric, &labels);
+                    }
+                }
+            }
+        }
     }
     out.extend_from_slice(&running);
+}
+
+/// Status buckets in the order [`bucket_index`] numbers them.
+const BUCKETS: [&str; 2] = [
+    BACKGROUND_ACTION_QUEUE_SIZE_BUCKET,
+    BACKGROUND_ACTION_RUNNING_SIZE_BUCKET,
+];
+/// Queue kinds in the order [`kind_index`] numbers them.
+const QUEUE_KINDS: [&str; 2] = [
+    BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND,
+    BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
+];
+
+fn bucket_index(status_bucket: &str) -> usize {
+    usize::from(status_bucket == BACKGROUND_ACTION_RUNNING_SIZE_BUCKET)
+}
+
+fn kind_index(queue_kind: &str) -> usize {
+    usize::from(queue_kind == BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND)
+}
+
+/// One tenant and task group's series groups, indexed by
+/// `[bucket_index][kind_index]`.
+type QueueSeriesGroups = [[QueueSeriesGroup; 2]; 2];
+
+/// A queue ranked for export: larger values first, then smaller names.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct RankedQueue {
+    value: u64,
+    name: Reverse<String>,
+}
+
+/// The series one `(shard, tenant, task_group, status_bucket, queue_kind)`
+/// group exports.
+#[derive(Debug, Default)]
+struct QueueSeriesGroup {
+    /// The largest queues so far, as a min-heap so the lowest-ranked one is
+    /// evicted first. Holds at most [`BACKGROUND_ACTION_QUEUE_SERIES_LIMIT`].
+    top: BinaryHeap<Reverse<RankedQueue>>,
+    /// Sum of the queues outside `top`.
+    overflow_value: u64,
+    /// Number of queues outside `top`.
+    overflow_queues: u64,
+}
+
+impl QueueSeriesGroup {
+    fn add(&mut self, value: u64, queue: &str) {
+        if self.top.len() < BACKGROUND_ACTION_QUEUE_SERIES_LIMIT {
+            self.push(value, queue);
+            return;
+        }
+        let outranks_lowest = self.top.peek().is_some_and(|Reverse(lowest)| {
+            value > lowest.value || (value == lowest.value && queue < lowest.name.0.as_str())
+        });
+        if !outranks_lowest {
+            self.fold(value);
+            return;
+        }
+        if let Some(Reverse(evicted)) = self.top.pop() {
+            self.fold(evicted.value);
+        }
+        self.push(value, queue);
+    }
+
+    fn push(&mut self, value: u64, queue: &str) {
+        self.top.push(Reverse(RankedQueue {
+            value,
+            name: Reverse(queue.to_string()),
+        }));
+    }
+
+    fn fold(&mut self, value: u64) {
+        self.overflow_value = self.overflow_value.saturating_add(value);
+        self.overflow_queues += 1;
+    }
+
+    fn write(&self, out: &mut Vec<u8>, metric: &str, labels: &SeriesLabels<'_>) {
+        for Reverse(queue) in &self.top {
+            write_background_action_series(out, metric, labels, &queue.name.0, queue.value, false);
+        }
+        if self.overflow_queues > 0 {
+            write_background_action_series(
+                out,
+                metric,
+                labels,
+                BACKGROUND_ACTION_OVERFLOW_QUEUE,
+                self.overflow_value,
+                true,
+            );
+        }
+    }
+}
+
+/// Labels a group's series share.
+struct SeriesLabels<'a> {
+    shard: &'a str,
+    tenant: &'a str,
+    task_group: &'a str,
+    queue_kind: &'a str,
 }
 
 fn write_gauge_family_header(out: &mut Vec<u8>, metric: &str, help: &str) {
@@ -2646,23 +2791,28 @@ fn write_gauge_family_header(out: &mut Vec<u8>, metric: &str, help: &str) {
 fn write_background_action_series(
     out: &mut Vec<u8>,
     metric: &str,
-    shard_label: &str,
-    series: &BackgroundActionQueueSeries<'_>,
+    labels: &SeriesLabels<'_>,
+    queue: &str,
+    value: u64,
+    overflow: bool,
 ) {
     out.extend_from_slice(metric.as_bytes());
-    let labels = [
-        ("{shard=\"", shard_label),
-        ("\",tenant=\"", series.tenant),
-        ("\",task_group=\"", series.task_group),
-        ("\",queue=\"", series.queue),
-        ("\",queue_kind=\"", series.queue_kind),
+    let pairs = [
+        ("{shard=\"", labels.shard),
+        ("\",tenant=\"", labels.tenant),
+        ("\",task_group=\"", labels.task_group),
+        ("\",queue=\"", queue),
+        ("\",queue_kind=\"", labels.queue_kind),
     ];
-    for (prefix, value) in labels {
+    for (prefix, label_value) in pairs {
         out.extend_from_slice(prefix.as_bytes());
-        escape_label_value(out, value);
+        escape_label_value(out, label_value);
+    }
+    if overflow {
+        out.extend_from_slice(b"\",queue_overflow=\"true");
     }
     out.extend_from_slice(b"\"} ");
-    out.extend_from_slice(series.value.to_string().as_bytes());
+    out.extend_from_slice(value.to_string().as_bytes());
     out.push(b'\n');
 }
 
