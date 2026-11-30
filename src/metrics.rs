@@ -14,7 +14,7 @@
 //!
 //! Then start the metrics server:
 //! ```ignore
-//! silo::metrics::run_metrics_server(addr, metrics.clone(), shutdown_rx).await;
+//! silo::metrics::run_metrics_server(addr, metrics.clone(), factory.clone(), shutdown_rx).await;
 //! ```
 //!
 //! Record metrics in your code:
@@ -22,13 +22,14 @@
 //! metrics.jobs_enqueued.with_label_values(&["0", "default"]).inc();
 //! ```
 
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::get};
 use prometheus::{
@@ -40,11 +41,15 @@ use tokio::sync::broadcast;
 use tower::{Layer, Service};
 use tracing::{debug, error};
 
-use crate::job_store_shard::counters::{
+use tower_http::compression::{CompressionLayer, CompressionLevel};
+
+use crate::factory::ShardFactory;
+use crate::job_store_shard::helpers::now_epoch_ms;
+use crate::job_store_shard::{
     BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND, BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
     BACKGROUND_ACTION_QUEUE_SIZE_BUCKET, BACKGROUND_ACTION_RUNNING_SIZE_BUCKET,
+    BackgroundActionQueueSeries, JobStoreShard,
 };
-use crate::job_store_shard::{JobStoreShard, JobStoreShardError};
 
 /// Default histogram buckets for request latencies (in seconds)
 const LATENCY_BUCKETS: &[f64] = &[
@@ -67,8 +72,6 @@ const READY_TO_START_LATENCY_MS_BUCKETS: &[f64] = &[
     1.0, 10.0, 50.0, 100.0, 500.0, 1000.0, 5000.0, 10000.0, 30000.0, 60000.0, 300000.0, 600000.0,
     1800000.0, 3600000.0,
 ];
-
-const BACKGROUND_ACTION_ZERO_RETENTION: Duration = Duration::from_secs(5 * 60);
 
 // SlateDB's `instrumented_object_store::stats` module is `pub(crate)` upstream,
 // so we hardcode these names. Once https://github.com/slatedb/slatedb/pull/1628
@@ -188,16 +191,6 @@ impl CompactionSubmissionOutcome {
     }
 }
 
-// (shard_id, tenant, task_group, queue, queue_kind)
-type BackgroundActionMetricKey = (String, String, String, String, String);
-type BackgroundActionGaugeState = Arc<Mutex<HashMap<BackgroundActionMetricKey, GaugeSeriesState>>>;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GaugeSeriesState {
-    NonZero,
-    Zero { since: Instant },
-}
-
 /// Silo metrics handle containing all metric instruments.
 #[derive(Clone)]
 pub struct Metrics {
@@ -209,10 +202,6 @@ pub struct Metrics {
     jobs_completed: CounterVec,
     job_attempts: CounterVec,
     job_wait_time: HistogramVec,
-    silo_background_actions_queue_size: GaugeVec,
-    silo_background_actions_running_size: GaugeVec,
-    background_actions_queue_state: BackgroundActionGaugeState,
-    background_actions_running_state: BackgroundActionGaugeState,
 
     // gRPC metrics
     grpc_requests: CounterVec,
@@ -357,30 +346,6 @@ pub struct Metrics {
     pub jemalloc: crate::jemalloc_metrics::JemallocMetrics,
 }
 
-/// Computed status gauges for Gadget background actions.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct BackgroundActionMetricSnapshot {
-    pub queue_size: HashMap<BackgroundActionMetricKey, u64>,
-    pub running_size: HashMap<BackgroundActionMetricKey, u64>,
-}
-
-impl BackgroundActionMetricSnapshot {
-    pub fn merge(&mut self, other: BackgroundActionMetricSnapshot) {
-        for (key, value) in other.queue_size {
-            increment(&mut self.queue_size, key, value);
-        }
-        for (key, value) in other.running_size {
-            increment(&mut self.running_size, key, value);
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct BackgroundActionStatusCounts {
-    // key: (shard, tenant, task_group, queue, queue_kind)
-    by_queue: HashMap<BackgroundActionMetricKey, u64>,
-}
-
 /// SlateDB per-shard metric instruments plus the previous-value map needed
 /// to translate SlateDB's absolute counters into Prometheus `inc_by(delta)`.
 ///
@@ -478,43 +443,6 @@ impl Metrics {
         self.job_wait_time
             .with_label_values(&[shard, task_group])
             .observe(wait_time_secs);
-    }
-
-    /// Record background action status gauge values for the current scrape.
-    pub fn record_background_action_metrics(&self, snapshot: BackgroundActionMetricSnapshot) {
-        let failed_shards = HashSet::new();
-        self.record_background_action_metrics_except_shards(snapshot, &failed_shards);
-    }
-
-    /// Record background action status gauges while preserving previous values
-    /// for shards whose background-action collection failed on this scrape.
-    pub(crate) fn record_background_action_metrics_except_shards(
-        &self,
-        snapshot: BackgroundActionMetricSnapshot,
-        failed_shards: &HashSet<String>,
-    ) {
-        self.record_background_action_gauge(
-            &self.silo_background_actions_queue_size,
-            &self.background_actions_queue_state,
-            &snapshot.queue_size,
-            failed_shards,
-        );
-        self.record_background_action_gauge(
-            &self.silo_background_actions_running_size,
-            &self.background_actions_running_state,
-            &snapshot.running_size,
-            failed_shards,
-        );
-    }
-
-    fn record_background_action_gauge(
-        &self,
-        gauge: &GaugeVec,
-        state: &BackgroundActionGaugeState,
-        values: &HashMap<BackgroundActionMetricKey, u64>,
-        failed_shards: &HashSet<String>,
-    ) {
-        record_background_action_gauge_inner(gauge, state, values, failed_shards);
     }
 
     /// Record a gRPC request.
@@ -1182,616 +1110,6 @@ impl Metrics {
     }
 }
 
-/// Build background action status gauges from all represented jobs in a shard.
-pub async fn collect_background_action_metrics_for_shard(
-    shard_id: &str,
-    shard: &JobStoreShard,
-) -> Result<BackgroundActionMetricSnapshot, JobStoreShardError> {
-    let mut queued = BackgroundActionStatusCounts::default();
-    let mut running = BackgroundActionStatusCounts::default();
-
-    for counter in shard.snapshot_background_action_queue_counters() {
-        match counter.status_bucket.as_str() {
-            BACKGROUND_ACTION_QUEUE_SIZE_BUCKET => queued.add_counter(
-                shard_id,
-                &counter.tenant,
-                &counter.task_group,
-                &counter.queue_kind,
-                &counter.queue,
-                counter.count,
-            ),
-            BACKGROUND_ACTION_RUNNING_SIZE_BUCKET => running.add_counter(
-                shard_id,
-                &counter.tenant,
-                &counter.task_group,
-                &counter.queue_kind,
-                &counter.queue,
-                counter.count,
-            ),
-            _ => {}
-        }
-    }
-
-    let mut snapshot = BackgroundActionMetricSnapshot::default();
-    queued.finish_into(&mut snapshot.queue_size);
-    running.finish_into(&mut snapshot.running_size);
-    Ok(snapshot)
-}
-
-impl BackgroundActionStatusCounts {
-    fn add_counter(
-        &mut self,
-        shard_id: &str,
-        tenant: &str,
-        task_group: &str,
-        queue_kind: &str,
-        queue: &str,
-        count: i64,
-    ) {
-        let Ok(count) = u64::try_from(count) else {
-            return;
-        };
-        if count == 0 {
-            return;
-        }
-        // Reject unknown queue_kind values rather than silently bucketing them
-        // — the counter-side constants are the source of truth.
-        if queue_kind != BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND
-            && queue_kind != BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND
-        {
-            return;
-        }
-
-        increment(
-            &mut self.by_queue,
-            (
-                shard_id.to_string(),
-                tenant.to_string(),
-                task_group.to_string(),
-                queue.to_string(),
-                queue_kind.to_string(),
-            ),
-            count,
-        );
-    }
-
-    fn finish_into(self, output: &mut HashMap<BackgroundActionMetricKey, u64>) {
-        for (key, count) in self.by_queue {
-            increment(output, key, count);
-        }
-    }
-}
-
-fn increment<K: Eq + std::hash::Hash>(map: &mut HashMap<K, u64>, key: K, amount: u64) {
-    *map.entry(key).or_insert(0) += amount;
-}
-
-/// Set each `(shard, tenant, task_group, queue, queue_kind)` series in
-/// `values`. Series that disappear from `values` are kept at `0` for a short
-/// retention period before deletion so Prometheus sees drained queues report
-/// zero before the label set disappears.
-fn record_background_action_gauge_inner(
-    gauge: &GaugeVec,
-    state: &BackgroundActionGaugeState,
-    values: &HashMap<BackgroundActionMetricKey, u64>,
-    failed_shards: &HashSet<String>,
-) {
-    record_background_action_gauge_inner_at(
-        gauge,
-        state,
-        values,
-        failed_shards,
-        Instant::now(),
-        BACKGROUND_ACTION_ZERO_RETENTION,
-    );
-}
-
-fn record_background_action_gauge_inner_at(
-    gauge: &GaugeVec,
-    state: &BackgroundActionGaugeState,
-    values: &HashMap<BackgroundActionMetricKey, u64>,
-    failed_shards: &HashSet<String>,
-    now: Instant,
-    zero_retention: Duration,
-) {
-    let mut to_remove = Vec::new();
-    let mut to_set = Vec::new();
-    {
-        let mut state = state.lock().unwrap();
-
-        for (key, value) in values {
-            if *value > 0 {
-                state.insert(key.clone(), GaugeSeriesState::NonZero);
-                to_set.push((key.clone(), *value as f64));
-            } else {
-                retain_zero_or_expire(
-                    &mut state,
-                    key.clone(),
-                    now,
-                    zero_retention,
-                    false,
-                    &mut to_set,
-                    &mut to_remove,
-                );
-            }
-        }
-
-        let missing: Vec<_> = state
-            .keys()
-            .filter(|key| !values.contains_key(*key) && !failed_shards.contains(&key.0))
-            .cloned()
-            .collect();
-        for key in missing {
-            retain_zero_or_expire(
-                &mut state,
-                key,
-                now,
-                zero_retention,
-                true,
-                &mut to_set,
-                &mut to_remove,
-            );
-        }
-    }
-
-    for (shard_id, tenant, task_group, queue, queue_kind) in &to_remove {
-        // `remove_label_values` returns Err if the series was never
-        // registered (e.g. process restart with stale state); that's
-        // fine — the goal is "no series in the scrape" either way.
-        let _ = gauge.remove_label_values(&[shard_id, tenant, task_group, queue, queue_kind]);
-    }
-    for ((shard_id, tenant, task_group, queue, queue_kind), value) in &to_set {
-        gauge
-            .with_label_values(&[shard_id, tenant, task_group, queue, queue_kind])
-            .set(*value);
-    }
-}
-
-fn retain_zero_or_expire(
-    state: &mut HashMap<BackgroundActionMetricKey, GaugeSeriesState>,
-    key: BackgroundActionMetricKey,
-    now: Instant,
-    zero_retention: Duration,
-    remember_new_zero: bool,
-    to_set: &mut Vec<(BackgroundActionMetricKey, f64)>,
-    to_remove: &mut Vec<BackgroundActionMetricKey>,
-) {
-    let zero_since = match state.entry(key.clone()) {
-        Entry::Occupied(mut entry) => match *entry.get() {
-            GaugeSeriesState::Zero { since } => since,
-            GaugeSeriesState::NonZero => {
-                entry.insert(GaugeSeriesState::Zero { since: now });
-                now
-            }
-        },
-        Entry::Vacant(entry) => {
-            if !remember_new_zero {
-                return;
-            }
-            entry.insert(GaugeSeriesState::Zero { since: now });
-            now
-        }
-    };
-
-    if now.saturating_duration_since(zero_since) >= zero_retention {
-        state.remove(&key);
-        to_remove.push(key);
-    } else {
-        to_set.push((key, 0.0));
-    }
-}
-
-#[cfg(test)]
-mod background_action_metric_tests {
-    use super::*;
-
-    fn key(
-        shard: &str,
-        tenant: &str,
-        task_group: &str,
-        queue: &str,
-        queue_kind: &str,
-    ) -> BackgroundActionMetricKey {
-        (
-            shard.to_string(),
-            tenant.to_string(),
-            task_group.to_string(),
-            queue.to_string(),
-            queue_kind.to_string(),
-        )
-    }
-
-    #[test]
-    fn explicit_and_implicit_queues_are_reported_with_queue_kind_label() {
-        let mut counts = BackgroundActionStatusCounts::default();
-
-        // An app that opts into a user queue contributes to BOTH the explicit
-        // series (under its user queue name) and the implicit series (under
-        // the platform queue it still acquires). Dashboards reconstruct
-        // "actions without a user-specified queue" via
-        // sum(implicit) - sum(explicit).
-        counts.add_counter(
-            "shard-a",
-            "env-env-1",
-            "default",
-            BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND,
-            "user-a",
-            1,
-        );
-        counts.add_counter(
-            "shard-a",
-            "env-env-1",
-            "default",
-            BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND,
-            "user-b",
-            1,
-        );
-        counts.add_counter(
-            "shard-a",
-            "env-env-1",
-            "default",
-            BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
-            "platform-a",
-            3,
-        );
-        counts.add_counter(
-            "shard-b",
-            "tenant-env-1",
-            "background",
-            BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
-            "x",
-            1,
-        );
-        let mut output = HashMap::new();
-        counts.finish_into(&mut output);
-
-        assert_eq!(
-            output.get(&key(
-                "shard-a",
-                "env-env-1",
-                "default",
-                "user-a",
-                "explicit"
-            )),
-            Some(&1)
-        );
-        assert_eq!(
-            output.get(&key(
-                "shard-a",
-                "env-env-1",
-                "default",
-                "user-b",
-                "explicit"
-            )),
-            Some(&1)
-        );
-        assert_eq!(
-            output.get(&key(
-                "shard-a",
-                "env-env-1",
-                "default",
-                "platform-a",
-                "implicit"
-            )),
-            Some(&3)
-        );
-        assert_eq!(
-            output.get(&key(
-                "shard-b",
-                "tenant-env-1",
-                "background",
-                "x",
-                "implicit"
-            )),
-            Some(&1)
-        );
-        assert!(
-            output
-                .keys()
-                .all(|(_, _, _, queue, _)| queue != "<no queue>"),
-            "no `<no queue>` synthesis: {output:?}"
-        );
-    }
-
-    #[test]
-    fn unknown_queue_kind_is_rejected() {
-        let mut counts = BackgroundActionStatusCounts::default();
-        counts.add_counter("shard-a", "env-env-1", "default", "bogus", "q", 5);
-        let mut output = HashMap::new();
-        counts.finish_into(&mut output);
-        assert!(output.is_empty());
-    }
-
-    #[test]
-    fn explicit_only_emits_only_explicit_series() {
-        let mut counts = BackgroundActionStatusCounts::default();
-
-        counts.add_counter(
-            "shard-a",
-            "env-env-1",
-            "default",
-            BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND,
-            "user-a",
-            1,
-        );
-
-        let mut output = HashMap::new();
-        counts.finish_into(&mut output);
-
-        assert_eq!(
-            output.get(&key(
-                "shard-a",
-                "env-env-1",
-                "default",
-                "user-a",
-                "explicit"
-            )),
-            Some(&1)
-        );
-        assert_eq!(output.len(), 1);
-    }
-
-    #[test]
-    fn drained_labels_emit_zero_until_retention_expires() {
-        let registry = Registry::new();
-        let gauge = GaugeVec::new(
-            Opts::new("test_bg_q", "test"),
-            &["shard", "tenant", "task_group", "queue", "queue_kind"],
-        )
-        .unwrap();
-        registry.register(Box::new(gauge.clone())).unwrap();
-        let state: BackgroundActionGaugeState = Arc::new(Mutex::new(HashMap::new()));
-        let failed_shards = HashSet::new();
-        let retention = Duration::from_secs(300);
-        let t0 = Instant::now();
-
-        let mut first = HashMap::new();
-        first.insert(key("shard-a", "env-1", "default", "user-a", "explicit"), 3);
-        first.insert(
-            key("shard-a", "env-1", "default", "platform-1", "implicit"),
-            3,
-        );
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &first,
-            &failed_shards,
-            t0,
-            retention,
-        );
-        assert_eq!(
-            gauge
-                .with_label_values(&["shard-a", "env-1", "default", "user-a", "explicit"])
-                .get(),
-            3.0
-        );
-
-        // user-a drops to 0 (removed from in-memory map -> absent from the
-        // next snapshot). The next record pass should keep the series and
-        // export zero during the retention window.
-        let mut second = HashMap::new();
-        second.insert(
-            key("shard-a", "env-1", "default", "platform-1", "implicit"),
-            2,
-        );
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &second,
-            &failed_shards,
-            t0 + Duration::from_secs(1),
-            retention,
-        );
-
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&registry.gather(), &mut buf)
-            .unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(
-            raw.contains(
-                "test_bg_q{queue=\"user-a\",queue_kind=\"explicit\",shard=\"shard-a\",task_group=\"default\",tenant=\"env-1\"} 0"
-            ),
-            "drained user-a series should be emitted as zero:\n{raw}"
-        );
-        assert!(
-            raw.contains("platform-1"),
-            "live series should remain:\n{raw}"
-        );
-
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &second,
-            &failed_shards,
-            t0 + retention + Duration::from_secs(1),
-            retention,
-        );
-
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&registry.gather(), &mut buf)
-            .unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(
-            !raw.contains("user-a"),
-            "user-a series should be removed after zero retention expires:\n{raw}"
-        );
-        assert!(
-            raw.contains("platform-1"),
-            "live series should remain after stale expiry:\n{raw}"
-        );
-    }
-
-    #[test]
-    fn nonzero_values_reset_zero_retention() {
-        let registry = Registry::new();
-        let gauge = GaugeVec::new(
-            Opts::new("test_bg_reset", "test"),
-            &["shard", "tenant", "task_group", "queue", "queue_kind"],
-        )
-        .unwrap();
-        registry.register(Box::new(gauge.clone())).unwrap();
-        let state: BackgroundActionGaugeState = Arc::new(Mutex::new(HashMap::new()));
-        let failed_shards = HashSet::new();
-        let retention = Duration::from_secs(300);
-        let t0 = Instant::now();
-        let metric_key = key("shard-a", "env-1", "default", "user-a", "explicit");
-
-        let mut values = HashMap::new();
-        values.insert(metric_key.clone(), 3);
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &values,
-            &failed_shards,
-            t0,
-            retention,
-        );
-
-        values.clear();
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &values,
-            &failed_shards,
-            t0 + Duration::from_secs(60),
-            retention,
-        );
-
-        values.insert(metric_key.clone(), 2);
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &values,
-            &failed_shards,
-            t0 + Duration::from_secs(120),
-            retention,
-        );
-
-        values.clear();
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &values,
-            &failed_shards,
-            t0 + Duration::from_secs(360),
-            retention,
-        );
-
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&registry.gather(), &mut buf)
-            .unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(
-            raw.contains(
-                "test_bg_reset{queue=\"user-a\",queue_kind=\"explicit\",shard=\"shard-a\",task_group=\"default\",tenant=\"env-1\"} 0"
-            ),
-            "nonzero value should reset the zero-retention timer:\n{raw}"
-        );
-
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &values,
-            &failed_shards,
-            t0 + Duration::from_secs(661),
-            retention,
-        );
-
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&registry.gather(), &mut buf)
-            .unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(
-            !raw.contains("user-a"),
-            "series should expire five minutes after the reset zero observation:\n{raw}"
-        );
-    }
-
-    #[test]
-    fn failed_shards_keep_previous_values() {
-        let registry = Registry::new();
-        let gauge = GaugeVec::new(
-            Opts::new("test_bg_failed", "test"),
-            &["shard", "tenant", "task_group", "queue", "queue_kind"],
-        )
-        .unwrap();
-        registry.register(Box::new(gauge.clone())).unwrap();
-        let state: BackgroundActionGaugeState = Arc::new(Mutex::new(HashMap::new()));
-        let failed_shards = HashSet::new();
-        let retention = Duration::from_secs(300);
-        let t0 = Instant::now();
-
-        let mut first = HashMap::new();
-        first.insert(key("shard-a", "env-1", "default", "user-a", "explicit"), 3);
-        first.insert(key("shard-b", "env-1", "default", "user-b", "explicit"), 4);
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &first,
-            &failed_shards,
-            t0,
-            retention,
-        );
-
-        let mut second = HashMap::new();
-        second.insert(key("shard-a", "env-1", "default", "user-a", "explicit"), 1);
-        let mut failed_shards = HashSet::new();
-        failed_shards.insert("shard-b".to_string());
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &second,
-            &failed_shards,
-            t0 + Duration::from_secs(1),
-            retention,
-        );
-
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&registry.gather(), &mut buf)
-            .unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(
-            raw.contains(
-                "test_bg_failed{queue=\"user-a\",queue_kind=\"explicit\",shard=\"shard-a\",task_group=\"default\",tenant=\"env-1\"} 1"
-            ),
-            "successfully collected shard should update:\n{raw}"
-        );
-        assert!(
-            raw.contains(
-                "test_bg_failed{queue=\"user-b\",queue_kind=\"explicit\",shard=\"shard-b\",task_group=\"default\",tenant=\"env-1\"} 4"
-            ),
-            "failed shard should keep its previous value:\n{raw}"
-        );
-
-        let failed_shards = HashSet::new();
-        record_background_action_gauge_inner_at(
-            &gauge,
-            &state,
-            &second,
-            &failed_shards,
-            t0 + Duration::from_secs(2),
-            retention,
-        );
-
-        let mut buf = Vec::new();
-        TextEncoder::new()
-            .encode(&registry.gather(), &mut buf)
-            .unwrap();
-        let raw = String::from_utf8(buf).unwrap();
-        assert!(
-            raw.contains(
-                "test_bg_failed{queue=\"user-b\",queue_kind=\"explicit\",shard=\"shard-b\",task_group=\"default\",tenant=\"env-1\"} 0"
-            ),
-            "once collection is no longer marked failed, omission should drain normally:\n{raw}"
-        );
-    }
-}
-
 impl SlatedbShardMetrics {
     /// Register the full set of SlateDB per-shard counters and gauges against
     /// `registry`. `metric_prefix` is prepended to every metric name so silo
@@ -2346,27 +1664,6 @@ pub fn init() -> anyhow::Result<Metrics> {
             &["shard", "task_group"],
         )?,
     );
-    let silo_background_actions_queue_size = register(
-        &registry,
-        GaugeVec::new(
-            Opts::new(
-                "silo_background_actions_queue_size",
-                "Number of Silo background action jobs waiting or scheduled to run",
-            ),
-            &["shard", "tenant", "task_group", "queue", "queue_kind"],
-        )?,
-    );
-    let silo_background_actions_running_size = register(
-        &registry,
-        GaugeVec::new(
-            Opts::new(
-                "silo_background_actions_running_size",
-                "Number of Silo background action jobs currently running",
-            ),
-            &["shard", "tenant", "task_group", "queue", "queue_kind"],
-        )?,
-    );
-
     // gRPC metrics
     let grpc_requests = register(
         &registry,
@@ -3209,10 +2506,6 @@ pub fn init() -> anyhow::Result<Metrics> {
         jobs_completed,
         job_attempts,
         job_wait_time,
-        silo_background_actions_queue_size,
-        silo_background_actions_running_size,
-        background_actions_queue_state: Arc::new(Mutex::new(HashMap::new())),
-        background_actions_running_state: Arc::new(Mutex::new(HashMap::new())),
         grpc_requests,
         grpc_request_duration,
         query_inflight,
@@ -3293,41 +2586,359 @@ pub fn init() -> anyhow::Result<Metrics> {
     })
 }
 
-/// Axum handler that gathers a registry and encodes it in Prometheus text format.
-async fn registry_handler(State(registry): State<Arc<Registry>>) -> impl IntoResponse {
-    let encoder = TextEncoder::new();
-    let metric_families = registry.gather();
+const BACKGROUND_ACTION_QUEUE_SIZE_METRIC: &str = "silo_background_actions_queue_size";
+const BACKGROUND_ACTION_QUEUE_SIZE_HELP: &str =
+    "Number of Silo background action jobs waiting or scheduled to run";
+const BACKGROUND_ACTION_RUNNING_SIZE_METRIC: &str = "silo_background_actions_running_size";
+const BACKGROUND_ACTION_RUNNING_SIZE_HELP: &str =
+    "Number of Silo background action jobs currently running";
 
-    let mut buffer = Vec::new();
-    match encoder.encode(&metric_families, &mut buffer) {
-        Ok(()) => (
-            StatusCode::OK,
-            [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
-            buffer,
-        ),
-        Err(e) => {
-            error!(error = %e, "failed to encode metrics");
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [("content-type", "text/plain; charset=utf-8")],
-                format!("Failed to encode metrics: {}", e).into_bytes(),
-            )
+/// Most queues a tenant exports as their own series per shard, queue kind and
+/// gauge. Its other queues are summed into one overflow series per task group.
+pub const BACKGROUND_ACTION_QUEUE_SERIES_LIMIT: usize = 50;
+
+/// `queue` label of an overflow series. The series also carries
+/// `queue_overflow="true"`, which no per-queue series has, so it cannot be
+/// mistaken for a queue that happens to share this name.
+pub const BACKGROUND_ACTION_OVERFLOW_QUEUE: &str = "<other queues>";
+
+/// Append the `silo_background_actions_queue_size` and
+/// `silo_background_actions_running_size` gauge families to `out` in
+/// Prometheus text format for the series `shards` export at `now_ms`.
+///
+/// For each shard, tenant, queue kind and gauge, the
+/// [`BACKGROUND_ACTION_QUEUE_SERIES_LIMIT`] queues with the most jobs across
+/// all task groups are exported, each with one series per task group it has
+/// jobs in (ties go to the lexicographically smaller queue name). A queue's
+/// concurrency limit spans task groups, so a queue is ranked by its total
+/// rather than by its share in any one task group. The tenant's other queues
+/// are summed into one [`BACKGROUND_ACTION_OVERFLOW_QUEUE`] series per task
+/// group, so the series of each task group still add up to its total and the
+/// output size depends on the number of tenants and task groups rather than
+/// queues.
+///
+/// These families are written straight from each shard's in-memory counters
+/// when `/metrics` is requested instead of living in the registry, so nothing
+/// is recomputed between requests. Ranking holds one entry per queue of the
+/// shard being written until that shard's series are written.
+pub fn encode_background_action_metrics(
+    shards: &[(String, Arc<JobStoreShard>)],
+    now_ms: i64,
+    out: &mut Vec<u8>,
+) {
+    let mut running = Vec::new();
+    write_gauge_family_header(
+        out,
+        BACKGROUND_ACTION_QUEUE_SIZE_METRIC,
+        BACKGROUND_ACTION_QUEUE_SIZE_HELP,
+    );
+    write_gauge_family_header(
+        &mut running,
+        BACKGROUND_ACTION_RUNNING_SIZE_METRIC,
+        BACKGROUND_ACTION_RUNNING_SIZE_HELP,
+    );
+    for (shard_label, shard) in shards {
+        let mut tenants: HashMap<String, TenantQueues> = HashMap::new();
+        shard.for_each_background_action_queue_series(now_ms, |series| {
+            if !tenants.contains_key(series.tenant) {
+                tenants.insert(series.tenant.to_string(), TenantQueues::default());
+            }
+            if let Some(tenant) = tenants.get_mut(series.tenant) {
+                tenant.add(&series);
+            }
+        });
+
+        for (tenant_name, tenant) in &tenants {
+            for (bucket, kind_groups) in BUCKETS.iter().zip(&tenant.groups) {
+                let (buf, metric) = if *bucket == BACKGROUND_ACTION_RUNNING_SIZE_BUCKET {
+                    (&mut running, BACKGROUND_ACTION_RUNNING_SIZE_METRIC)
+                } else {
+                    (&mut *out, BACKGROUND_ACTION_QUEUE_SIZE_METRIC)
+                };
+                for (queue_kind, group) in QUEUE_KINDS.iter().zip(kind_groups) {
+                    let labels = GroupLabels {
+                        shard: shard_label,
+                        tenant: tenant_name,
+                        queue_kind,
+                        task_groups: &tenant.task_groups,
+                    };
+                    group.write(buf, metric, &labels);
+                }
+            }
+        }
+    }
+    out.extend_from_slice(&running);
+}
+
+/// Status buckets in the order [`bucket_index`] numbers them.
+const BUCKETS: [&str; 2] = [
+    BACKGROUND_ACTION_QUEUE_SIZE_BUCKET,
+    BACKGROUND_ACTION_RUNNING_SIZE_BUCKET,
+];
+/// Queue kinds in the order [`kind_index`] numbers them.
+const QUEUE_KINDS: [&str; 2] = [
+    BACKGROUND_ACTION_EXPLICIT_QUEUE_KIND,
+    BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND,
+];
+
+fn bucket_index(status_bucket: &str) -> usize {
+    usize::from(status_bucket == BACKGROUND_ACTION_RUNNING_SIZE_BUCKET)
+}
+
+fn kind_index(queue_kind: &str) -> usize {
+    usize::from(queue_kind == BACKGROUND_ACTION_IMPLICIT_QUEUE_KIND)
+}
+
+/// One tenant's background action series on one shard.
+#[derive(Debug, Default)]
+struct TenantQueues {
+    /// The task groups the tenant's series use. Queues refer to them by index.
+    task_groups: Vec<String>,
+    /// Indexed by `[bucket_index][kind_index]`.
+    groups: [[QueueGroup; 2]; 2],
+}
+
+impl TenantQueues {
+    fn add(&mut self, series: &BackgroundActionQueueSeries<'_>) {
+        let task_group = match self
+            .task_groups
+            .iter()
+            .position(|task_group| task_group == series.task_group)
+        {
+            Some(index) => index,
+            None => {
+                self.task_groups.push(series.task_group.to_string());
+                self.task_groups.len() - 1
+            }
+        };
+        self.groups[bucket_index(series.status_bucket)][kind_index(series.queue_kind)].add(
+            series.queue,
+            task_group,
+            series.value,
+        );
+    }
+}
+
+/// The queues of one tenant, status bucket and queue kind on one shard.
+#[derive(Debug, Default)]
+struct QueueGroup {
+    /// Each queue's `(task group index, value)` pairs.
+    queues: HashMap<String, Vec<(usize, u64)>>,
+}
+
+impl QueueGroup {
+    fn add(&mut self, queue: &str, task_group: usize, value: u64) {
+        if let Some(values) = self.queues.get_mut(queue) {
+            values.push((task_group, value));
+            return;
+        }
+        self.queues
+            .insert(queue.to_string(), vec![(task_group, value)]);
+    }
+
+    /// The names of the queues exported as their own series: the
+    /// [`BACKGROUND_ACTION_QUEUE_SERIES_LIMIT`] with the largest totals, ties
+    /// going to the smaller name.
+    fn kept_queues(&self) -> HashSet<&str> {
+        // A min-heap on (total, reversed name): popping drops the lowest total,
+        // and among equal totals the larger name.
+        let mut top: BinaryHeap<Reverse<(u64, Reverse<&str>)>> =
+            BinaryHeap::with_capacity(BACKGROUND_ACTION_QUEUE_SERIES_LIMIT + 1);
+        for (queue, values) in &self.queues {
+            let total = values
+                .iter()
+                .fold(0u64, |total, (_, value)| total.saturating_add(*value));
+            top.push(Reverse((total, Reverse(queue.as_str()))));
+            if top.len() > BACKGROUND_ACTION_QUEUE_SERIES_LIMIT {
+                top.pop();
+            }
+        }
+        top.into_iter()
+            .map(|Reverse((_, Reverse(queue)))| queue)
+            .collect()
+    }
+
+    fn write(&self, out: &mut Vec<u8>, metric: &str, labels: &GroupLabels<'_>) {
+        let kept = self.kept_queues();
+        // Per task group index: the summed value of the folded queues, if any.
+        let mut overflow: Vec<Option<u64>> = vec![None; labels.task_groups.len()];
+        for (queue, values) in &self.queues {
+            let is_kept = kept.contains(queue.as_str());
+            for (task_group, value) in values {
+                if is_kept {
+                    if let Some(task_group) = labels.task_groups.get(*task_group) {
+                        write_background_action_series(
+                            out,
+                            metric,
+                            &labels.series(task_group),
+                            queue,
+                            *value,
+                            false,
+                        );
+                    }
+                } else if let Some(slot) = overflow.get_mut(*task_group) {
+                    *slot = Some(slot.unwrap_or(0).saturating_add(*value));
+                }
+            }
+        }
+        for (task_group, value) in labels.task_groups.iter().zip(overflow) {
+            if let Some(value) = value {
+                write_background_action_series(
+                    out,
+                    metric,
+                    &labels.series(task_group),
+                    BACKGROUND_ACTION_OVERFLOW_QUEUE,
+                    value,
+                    true,
+                );
+            }
         }
     }
 }
 
-/// Serve a Prometheus `/metrics` endpoint backed by `registry`.
-///
-/// Used by both the silo server and silo-compactor binaries.
-pub async fn serve_registry(
-    addr: SocketAddr,
+/// Labels shared by one [`QueueGroup`]'s series.
+struct GroupLabels<'a> {
+    shard: &'a str,
+    tenant: &'a str,
+    queue_kind: &'a str,
+    task_groups: &'a [String],
+}
+
+impl<'a> GroupLabels<'a> {
+    fn series(&self, task_group: &'a str) -> SeriesLabels<'a> {
+        SeriesLabels {
+            shard: self.shard,
+            tenant: self.tenant,
+            task_group,
+            queue_kind: self.queue_kind,
+        }
+    }
+}
+
+/// Labels of one series other than `queue`.
+struct SeriesLabels<'a> {
+    shard: &'a str,
+    tenant: &'a str,
+    task_group: &'a str,
+    queue_kind: &'a str,
+}
+
+fn write_gauge_family_header(out: &mut Vec<u8>, metric: &str, help: &str) {
+    for part in [
+        "# HELP ",
+        metric,
+        " ",
+        help,
+        "\n# TYPE ",
+        metric,
+        " gauge\n",
+    ] {
+        out.extend_from_slice(part.as_bytes());
+    }
+}
+
+fn write_background_action_series(
+    out: &mut Vec<u8>,
+    metric: &str,
+    labels: &SeriesLabels<'_>,
+    queue: &str,
+    value: u64,
+    overflow: bool,
+) {
+    out.extend_from_slice(metric.as_bytes());
+    let pairs = [
+        ("{shard=\"", labels.shard),
+        ("\",tenant=\"", labels.tenant),
+        ("\",task_group=\"", labels.task_group),
+        ("\",queue=\"", queue),
+        ("\",queue_kind=\"", labels.queue_kind),
+    ];
+    for (prefix, label_value) in pairs {
+        out.extend_from_slice(prefix.as_bytes());
+        escape_label_value(out, label_value);
+    }
+    if overflow {
+        out.extend_from_slice(b"\",queue_overflow=\"true");
+    }
+    out.extend_from_slice(b"\"} ");
+    out.extend_from_slice(value.to_string().as_bytes());
+    out.push(b'\n');
+}
+
+/// Escape a label value for the Prometheus text format: backslash, double
+/// quote and line feed are the only characters that need it.
+fn escape_label_value(out: &mut Vec<u8>, value: &str) {
+    for byte in value.bytes() {
+        match byte {
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            other => out.push(other),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct MetricsEndpointState {
     registry: Arc<Registry>,
+    /// Source of the background action gauge families; `None` for binaries
+    /// that own no shards.
+    factory: Option<Arc<ShardFactory>>,
+}
+
+fn encode_metrics_endpoint(state: &MetricsEndpointState) -> prometheus::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    TextEncoder::new().encode(&state.registry.gather(), &mut buffer)?;
+    if let Some(factory) = &state.factory {
+        let shards: Vec<(String, Arc<JobStoreShard>)> = factory
+            .instances()
+            .into_iter()
+            .map(|(shard_id, shard)| (shard_id.to_string(), shard))
+            .collect();
+        encode_background_action_metrics(&shards, now_epoch_ms(), &mut buffer);
+    }
+    Ok(buffer)
+}
+
+/// Axum handler that encodes the registry, and the background action gauge
+/// families when the endpoint has a shard factory, in Prometheus text format.
+async fn metrics_handler(State(state): State<MetricsEndpointState>) -> impl IntoResponse {
+    // Encoding is CPU-bound and grows with the number of series, so it runs off
+    // the async worker threads.
+    let error = match tokio::task::spawn_blocking(move || encode_metrics_endpoint(&state)).await {
+        Ok(Ok(buffer)) => {
+            return (
+                StatusCode::OK,
+                [("content-type", "text/plain; version=0.0.4; charset=utf-8")],
+                buffer,
+            );
+        }
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => e.to_string(),
+    };
+    error!(error = %error, "failed to encode metrics");
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        [("content-type", "text/plain; charset=utf-8")],
+        format!("Failed to encode metrics: {error}").into_bytes(),
+    )
+}
+
+/// Router serving `/metrics` from `registry`, plus the background action gauge
+/// families of `factory`'s shards when a factory is given. Responses are
+/// gzip-compressed for clients that accept it.
+pub fn metrics_router(registry: Arc<Registry>, factory: Option<Arc<ShardFactory>>) -> Router {
+    Router::new()
+        .route("/metrics", get(metrics_handler))
+        .with_state(MetricsEndpointState { registry, factory })
+        .layer(CompressionLayer::new().quality(CompressionLevel::Fastest))
+}
+
+async fn serve_metrics_router(
+    addr: SocketAddr,
+    app: Router,
     mut shutdown: broadcast::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let app = Router::new()
-        .route("/metrics", get(registry_handler))
-        .with_state(registry);
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
     debug!(addr = %addr, "metrics server started");
 
@@ -3341,13 +2952,31 @@ pub async fn serve_registry(
     Ok(())
 }
 
-/// Run the Prometheus metrics HTTP server backed by silo's `Metrics` registry.
+/// Serve a Prometheus `/metrics` endpoint backed by `registry` alone.
+///
+/// Used by the silo-compactor binary, which owns no shards.
+pub async fn serve_registry(
+    addr: SocketAddr,
+    registry: Arc<Registry>,
+    shutdown: broadcast::Receiver<()>,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    serve_metrics_router(addr, metrics_router(registry, None), shutdown).await
+}
+
+/// Run the Prometheus metrics HTTP server backed by silo's `Metrics` registry
+/// and the background action counters of `factory`'s shards.
 pub async fn run_metrics_server(
     addr: SocketAddr,
     metrics: Metrics,
+    factory: Arc<ShardFactory>,
     shutdown: broadcast::Receiver<()>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    serve_registry(addr, metrics.registry.clone(), shutdown).await
+    serve_metrics_router(
+        addr,
+        metrics_router(metrics.registry.clone(), Some(factory)),
+        shutdown,
+    )
+    .await
 }
 
 /// Map a tonic status code to a short uppercase label matching the gRPC spec

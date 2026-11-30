@@ -184,10 +184,15 @@ async fn main() -> anyhow::Result<()> {
         let metrics_addr: SocketAddr = cfg.metrics.addr.parse()?;
         let metrics_shutdown = shutdown_tx.subscribe();
         let metrics_for_server = m.clone();
+        let metrics_factory = factory.clone();
         Some(tokio::spawn(async move {
-            if let Err(e) =
-                metrics::run_metrics_server(metrics_addr, metrics_for_server, metrics_shutdown)
-                    .await
+            if let Err(e) = metrics::run_metrics_server(
+                metrics_addr,
+                metrics_for_server,
+                metrics_factory,
+                metrics_shutdown,
+            )
+            .await
             {
                 error!(error = %e, "metrics server error");
             }
