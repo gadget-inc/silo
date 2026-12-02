@@ -12,7 +12,8 @@ use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::common::ScalarValue;
 use silo::job_attempt::AttemptOutcome;
 use silo::job_store_shard::{
-    ENQUEUE_TIME_INDEX_VERSION, JobStoreShard, STATUS_ENQUEUE_TIME_INDEX_VERSION,
+    ENQUEUE_TIME_INDEX_VERSION, JobStoreShard, METADATA_ENQUEUE_TIME_INDEX_VERSION,
+    MOVED_START_LIST_VERSION, STATUS_ENQUEUE_TIME_INDEX_VERSION,
 };
 use silo::query::ShardQueryEngine;
 use test_helpers::*;
@@ -211,8 +212,10 @@ async fn ids(engine: &ShardQueryEngine, query: &str, params: &[ScalarValue]) -> 
     ids_of(&collect(engine, query, params).await)
 }
 
-/// Assert the query returns the same rows in the same order at version 2
-/// as at version 1, and return the version-2 rows.
+/// Assert the query returns the same rows in the same order at version 2,
+/// and at version 4 (a Waiting or Scheduled listing reads the moved-start
+/// list), as at version 1, and return the version-2 rows. Leaves the shard
+/// at version 2.
 async fn assert_same_as_version_1(
     shard: &JobStoreShard,
     engine: &ShardQueryEngine,
@@ -226,6 +229,10 @@ async fn assert_same_as_version_1(
         "{query}: version 1 must not take the listing path: {line}"
     );
     let baseline = ids(engine, query, params).await;
+
+    set_version(shard, MOVED_START_LIST_VERSION).await;
+    let moved = ids(engine, query, params).await;
+    assert_eq!(moved, baseline, "{query} with {params:?} at version 4");
 
     set_version(shard, STATUS_ENQUEUE_TIME_INDEX_VERSION).await;
     let indexed = ids(engine, query, params).await;
@@ -1601,4 +1608,536 @@ async fn residual_filters_beside_the_listing_strategy_return_full_pages() {
     let explain = explain_text(&engine, &listing(5, 5), params).await;
     assert!(explain.contains(LISTING_LABEL), "{explain}");
     assert!(explain.contains("FilterExec"), "{explain}");
+}
+
+/// Enqueue `count` first attempts a day out, a millisecond apart, so they
+/// fill the future side of the split and sort ahead of every due job.
+async fn seed_future(shard: &JobStoreShard, prefix: &str, count: usize) {
+    let start = now_ms() + 86_400_000;
+    enqueue_first_attempts(shard, prefix, count, |i| start + i as i64).await;
+}
+
+/// Enqueue `count` first attempts with ids `{prefix}-{i:05}`, spread over
+/// the four priorities, starting at `start_at(i)`.
+async fn enqueue_first_attempts(
+    shard: &JobStoreShard,
+    prefix: &str,
+    count: usize,
+    start_at: impl Fn(usize) -> i64,
+) {
+    use futures::StreamExt;
+    futures::stream::iter((0..count).map(|i| {
+        let start = start_at(i);
+        async move {
+            shard
+                .enqueue(
+                    "-",
+                    Some(format!("{prefix}-{i:05}")),
+                    PRIORITIES[i % PRIORITIES.len()],
+                    start,
+                    None,
+                    msgpack_payload(&serde_json::json!({ "i": i })),
+                    vec![],
+                    None,
+                    "default",
+                )
+                .await
+                .expect("enqueue");
+        }
+    }))
+    .buffer_unordered(32)
+    .collect::<Vec<()>>()
+    .await;
+}
+
+/// Enqueue `count` first attempts due now, enqueued between the future jobs
+/// and the retries `seed_scheduled` writes, so they sort ahead of the retries.
+async fn seed_due(shard: &JobStoreShard, prefix: &str, count: usize) {
+    let start = now_ms() - 10_000;
+    enqueue_first_attempts(shard, prefix, count, |i| start - i as i64).await;
+}
+
+fn assert_unique(rows: &[String]) {
+    let mut seen = std::collections::HashSet::new();
+    for id in rows {
+        assert!(seen.insert(id), "{id} listed twice in {rows:?}");
+    }
+}
+
+/// The env this guards: a million first attempts scheduled years out and a
+/// handful due. Below version 4 the walk reads every future key before the
+/// first due one; at version 4 it reads the first attempts enqueued at or
+/// before now and the moved-start list's later ones.
+#[silo::test]
+async fn waiting_listing_behind_thousands_of_future_jobs_reads_the_due_side() {
+    let (_tmp, shard, metrics) = open_temp_shard_with_metrics().await;
+    seed_scheduled(&shard).await;
+    let future = 6000usize;
+    seed_future(&shard, "future", future).await;
+    // Expedited first attempts are due but keep their future enqueue time,
+    // so they come from the moved-start list: the newest sorts ahead of
+    // every future row and the other sits among them.
+    shard
+        .expedite_job("-", "future-05999")
+        .await
+        .expect("expedite");
+    shard
+        .expedite_job("-", "future-03000")
+        .await
+        .expect("expedite");
+    let engine = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("engine");
+    let shard_name = shard.name().to_string();
+
+    for priority in [None, Some(0i64), Some(5)] {
+        let query = tab_query("status_kind = $2", priority.is_some());
+        let mut params = vec![utf8("-"), utf8("Waiting")];
+        if let Some(p) = priority {
+            params.push(int(p));
+        }
+        params.push(int(100));
+        params.push(int(0));
+        let rows = assert_same_as_version_1(&shard, &engine, &query, &params).await;
+        assert_unique(&rows);
+        if priority.is_none() {
+            for id in ["future-05999", "future-03000", "waiting-00", "retry-00"] {
+                assert!(rows.contains(&id.to_string()), "{id} missing from {rows:?}");
+            }
+            assert_eq!(rows.first().map(String::as_str), Some("future-05999"));
+        }
+
+        // Without the moved-start list the walk reads past every future
+        // first attempt at the listed priorities.
+        set_version(&shard, METADATA_ENQUEUE_TIME_INDEX_VERSION).await;
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        assert_eq!(ids(&engine, &query, &params).await, rows);
+        let walked = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        let behind = if priority.is_some() {
+            future / 4
+        } else {
+            future
+        };
+        assert!(
+            walked >= behind as f64,
+            "{params:?}: version 3 scanned only {walked} keys behind {behind} future jobs"
+        );
+
+        set_version(&shard, MOVED_START_LIST_VERSION).await;
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        assert_eq!(ids(&engine, &query, &params).await, rows);
+        let keys = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        assert!(
+            keys < 64.0,
+            "{params:?}: scanned {keys} keys behind {future} future jobs"
+        );
+    }
+
+    // Paging across the moved-start rows has no gaps or duplicates.
+    let query = tab_query("status_kind = $2", false);
+    let all = ids(
+        &engine,
+        &query,
+        &[utf8("-"), utf8("Waiting"), int(100), int(0)],
+    )
+    .await;
+    let mut paged = Vec::new();
+    for offset in (0..all.len()).step_by(3) {
+        paged.extend(
+            ids(
+                &engine,
+                &query,
+                &[utf8("-"), utf8("Waiting"), int(3), int(offset as i64)],
+            )
+            .await,
+        );
+    }
+    assert_eq!(paged, all);
+
+    // The capped count the IDE runs, and the uncapped one.
+    for count in [
+        "SELECT COUNT(*) FROM (SELECT id FROM jobs WHERE tenant = $1 AND status_kind = $2 LIMIT 10000)",
+        "SELECT COUNT(*) FROM jobs WHERE tenant = $1 AND status_kind = $2",
+    ] {
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        let counted = count_of(&engine, count, &[utf8("-"), utf8("Waiting")]).await;
+        let keys = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        assert_eq!(counted as usize, all.len(), "{count}");
+        assert!(keys < 64.0, "{count}: scanned {keys} keys");
+    }
+
+    // A projection of job-record columns hydrates the same rows.
+    let hydrated = "SELECT id, current_attempt, payload FROM jobs WHERE tenant = $1 AND status_kind = $2 ORDER BY id";
+    let params = [utf8("-"), utf8("Waiting")];
+    set_version(&shard, ENQUEUE_TIME_INDEX_VERSION).await;
+    let baseline = pretty_format_batches(&collect(&engine, hydrated, &params).await)
+        .expect("format")
+        .to_string();
+    for version in [STATUS_ENQUEUE_TIME_INDEX_VERSION, MOVED_START_LIST_VERSION] {
+        set_version(&shard, version).await;
+        let line = plan_line(&engine, hydrated, &params).await;
+        assert!(
+            line.contains("path=JobPairs") && line.contains("split=waiting"),
+            "{line}"
+        );
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        let indexed = pretty_format_batches(&collect(&engine, hydrated, &params).await)
+            .expect("format")
+            .to_string();
+        let keys = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        assert_eq!(indexed, baseline, "version {version}");
+        if version == MOVED_START_LIST_VERSION {
+            assert!(keys < 64.0, "{hydrated}: scanned {keys} keys");
+        }
+    }
+}
+
+/// The mirror case: a due backlog behind the few future jobs. At version 4
+/// the Scheduled listing reads only the first attempts enqueued after now
+/// (and the moved-start list's earlier ones), never the backlog.
+#[silo::test]
+async fn scheduled_listing_behind_thousands_of_due_jobs_reads_the_future_side() {
+    let (_tmp, shard, metrics) = open_temp_shard_with_metrics().await;
+    seed_scheduled(&shard).await;
+    let due = 6000usize;
+    seed_due(&shard, "due", due).await;
+    seed_future(&shard, "future", 3).await;
+    let engine = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("engine");
+    let shard_name = shard.name().to_string();
+
+    for predicate in ["status_kind = $2", "status_kind IN ($2)"] {
+        let query = tab_query(predicate, false);
+        let params = [utf8("-"), utf8("Scheduled"), int(100), int(0)];
+        let rows = assert_same_as_version_1(&shard, &engine, &query, &params).await;
+        assert_unique(&rows);
+        assert_eq!(rows.len(), 3 + 6, "{rows:?}");
+
+        // The listing stops at its limit, so without the moved-start list it
+        // reads the backlog only when the limit outlasts the future jobs.
+        set_version(&shard, METADATA_ENQUEUE_TIME_INDEX_VERSION).await;
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        assert_eq!(ids(&engine, &query, &params).await, rows);
+        let walked = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        assert!(walked >= due as f64, "version 3 scanned only {walked} keys");
+
+        set_version(&shard, MOVED_START_LIST_VERSION).await;
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        assert_eq!(ids(&engine, &query, &params).await, rows);
+        let keys = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        assert!(
+            keys < 64.0,
+            "{query}: scanned {keys} keys behind {due} due jobs"
+        );
+    }
+
+    let hydrated =
+        "SELECT id, current_attempt FROM jobs WHERE tenant = $1 AND status_kind = $2 ORDER BY id";
+    let params = [utf8("-"), utf8("Scheduled")];
+    set_version(&shard, ENQUEUE_TIME_INDEX_VERSION).await;
+    let baseline = pretty_format_batches(&collect(&engine, hydrated, &params).await)
+        .expect("format")
+        .to_string();
+    for version in [STATUS_ENQUEUE_TIME_INDEX_VERSION, MOVED_START_LIST_VERSION] {
+        set_version(&shard, version).await;
+        let keys_before = metrics.query_scanned_keys_value(&shard_name);
+        let indexed = pretty_format_batches(&collect(&engine, hydrated, &params).await)
+            .expect("format")
+            .to_string();
+        let keys = metrics.query_scanned_keys_value(&shard_name) - keys_before;
+        assert_eq!(indexed, baseline, "version {version}");
+        if version == MOVED_START_LIST_VERSION {
+            assert!(keys < 64.0, "{hydrated}: scanned {keys} keys");
+        }
+    }
+}
+
+/// The shapes a random-history listing is compared on: each tab with and
+/// without a priority pin, a first-attempt pin, a mixed list, and paging.
+fn random_history_shapes() -> Vec<(String, Vec<ScalarValue>)> {
+    let mut shapes = Vec::new();
+    for status in ["Waiting", "Scheduled"] {
+        shapes.push((
+            tab_query("status_kind = $2", false),
+            vec![utf8("-"), utf8(status), int(1_000), int(0)],
+        ));
+        shapes.push((
+            tab_query("status_kind = $2", false),
+            vec![utf8("-"), utf8(status), int(7), int(5)],
+        ));
+        for p in [0i64, 50] {
+            shapes.push((
+                tab_query("status_kind = $2", true),
+                vec![utf8("-"), utf8(status), int(p), int(1_000), int(0)],
+            ));
+        }
+        shapes.push((
+            tab_query("status_kind = $2 AND current_attempt = 1", false),
+            vec![utf8("-"), utf8(status), int(1_000), int(0)],
+        ));
+    }
+    shapes.push((
+        tab_query("status_kind IN ($2, $3)", false)
+            .replace("LIMIT $3 OFFSET $4", "LIMIT $4 OFFSET $5"),
+        vec![
+            utf8("-"),
+            utf8("Waiting"),
+            utf8("Running"),
+            int(1_000),
+            int(0),
+        ],
+    ));
+    shapes
+}
+
+/// Random enqueues, expedites, attempts, cancels, restarts, and deletes:
+/// after each round the moved-start list matches the statuses, and every
+/// Waiting and Scheduled listing, count, and hydrated projection at version
+/// 4 is exactly the version-1 answer. Every start time is an hour or more
+/// from now, or already past, so no job crosses the clock between the
+/// compared queries.
+#[silo::test]
+async fn random_histories_list_the_same_rows_at_version_4_as_at_version_1() {
+    use rand::{Rng, SeedableRng};
+    let (_tmp, shard) = open_temp_shard().await;
+    let engine = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("engine");
+    let mut rng = rand_chacha::ChaCha8Rng::seed_from_u64(0x00C0_FFEE);
+    let mut made: Vec<String> = Vec::new();
+    let mut enqueued = 0usize;
+    let error = AttemptOutcome::Error {
+        error_code: "E".to_string(),
+        error: vec![],
+    };
+    let retry = silo::retry::RetryPolicy {
+        retry_count: 2,
+        initial_interval_ms: 0,
+        max_interval_ms: 1,
+        randomize_interval: false,
+        backoff_factor: 1.0,
+    };
+
+    for round in 0..6 {
+        for _ in 0..60 {
+            let now = now_ms();
+            let pick = |rng: &mut rand_chacha::ChaCha8Rng| {
+                (!made.is_empty()).then(|| made[rng.random_range(0..made.len())].clone())
+            };
+            match rng.random_range(0..10) {
+                0..=3 => {
+                    let id = format!("job-{enqueued:04}");
+                    enqueued += 1;
+                    let start = match rng.random_range(0..4) {
+                        0 => now + rng.random_range(1..2_000) * 3_600_000,
+                        1 => now - rng.random_range(1..1_000) * 1_000,
+                        2 => 0,
+                        _ => now,
+                    };
+                    shard
+                        .enqueue(
+                            "-",
+                            Some(id.clone()),
+                            PRIORITIES[rng.random_range(0..PRIORITIES.len())],
+                            start,
+                            rng.random_bool(0.4).then(|| retry.clone()),
+                            msgpack_payload(&serde_json::json!({ "id": id })),
+                            vec![],
+                            None,
+                            "default",
+                        )
+                        .await
+                        .expect("enqueue");
+                    made.push(id);
+                }
+                4 | 5 => {
+                    if let Some(id) = pick(&mut rng) {
+                        let _ = shard.expedite_job("-", &id).await;
+                    }
+                }
+                6 => {
+                    let tasks = shard
+                        .dequeue("worker", "default", rng.random_range(1..6))
+                        .await
+                        .expect("dequeue")
+                        .tasks;
+                    for task in tasks {
+                        // Some attempts stay leased, so Running is populated.
+                        let outcome = match rng.random_range(0..3) {
+                            0 => continue,
+                            1 => AttemptOutcome::Success { result: vec![] },
+                            _ => error.clone(),
+                        };
+                        shard
+                            .report_attempt_outcome(task.attempt().task_id(), outcome)
+                            .await
+                            .expect("report");
+                    }
+                }
+                7 => {
+                    if let Some(id) = pick(&mut rng) {
+                        let _ = shard.cancel_job("-", &id).await;
+                    }
+                }
+                8 => {
+                    if let Some(id) = pick(&mut rng) {
+                        let _ = shard.restart_job("-", &id).await;
+                    }
+                }
+                _ => {
+                    if let Some(id) = pick(&mut rng)
+                        && shard.delete_job("-", &id).await.is_ok()
+                    {
+                        made.retain(|other| other != &id);
+                    }
+                }
+            }
+        }
+
+        let listed = assert_moved_start_list_consistent(&shard, "-").await;
+        for (query, params) in random_history_shapes() {
+            let rows = assert_same_as_version_1(&shard, &engine, &query, &params).await;
+            assert_unique(&rows);
+        }
+        for (status, count) in [
+            (
+                "Waiting",
+                "SELECT COUNT(*) FROM jobs WHERE tenant = $1 AND status_kind = $2",
+            ),
+            (
+                "Scheduled",
+                "SELECT COUNT(*) FROM (SELECT id FROM jobs WHERE tenant = $1 AND status_kind = $2 LIMIT 10000)",
+            ),
+        ] {
+            let params = [utf8("-"), utf8(status)];
+            set_version(&shard, ENQUEUE_TIME_INDEX_VERSION).await;
+            let baseline = count_of(&engine, count, &params).await;
+            set_version(&shard, MOVED_START_LIST_VERSION).await;
+            assert_eq!(
+                count_of(&engine, count, &params).await,
+                baseline,
+                "{count} {status}"
+            );
+        }
+        for status in ["Waiting", "Scheduled"] {
+            let hydrated = "SELECT id, current_attempt, status_kind FROM jobs \
+                            WHERE tenant = $1 AND status_kind = $2 ORDER BY id";
+            let params = [utf8("-"), utf8(status)];
+            set_version(&shard, ENQUEUE_TIME_INDEX_VERSION).await;
+            let baseline = pretty_format_batches(&collect(&engine, hydrated, &params).await)
+                .expect("format")
+                .to_string();
+            set_version(&shard, MOVED_START_LIST_VERSION).await;
+            let line = plan_line(&engine, hydrated, &params).await;
+            assert!(line.contains("path=JobPairs"), "{line}");
+            let indexed = pretty_format_batches(&collect(&engine, hydrated, &params).await)
+                .expect("format")
+                .to_string();
+            assert_eq!(indexed, baseline, "round {round} {status} with {listed:?}");
+        }
+    }
+    assert!(
+        !assert_moved_start_list_consistent(&shard, "-")
+            .await
+            .is_empty(),
+        "the history should leave expedited first attempts listed"
+    );
+}
+
+/// A rate limiter that always reports over-limit, so every `CheckRateLimit`
+/// task is rescheduled with backoff.
+struct AlwaysOverLimit;
+
+#[async_trait::async_trait]
+impl silo::gubernator::RateLimitClient for AlwaysOverLimit {
+    async fn check_rate_limit(
+        &self,
+        _name: &str,
+        _unique_key: &str,
+        _hits: i64,
+        limit: i64,
+        duration_ms: i64,
+        _algorithm: silo::pb::gubernator::Algorithm,
+        _behavior: i32,
+    ) -> Result<silo::gubernator::RateLimitResult, silo::gubernator::GubernatorError> {
+        Ok(silo::gubernator::RateLimitResult {
+            under_limit: false,
+            limit,
+            remaining: 0,
+            reset_time_ms: now_ms() + duration_ms,
+            error: None,
+        })
+    }
+
+    async fn health_check(&self) -> Result<(String, i32), silo::gubernator::GubernatorError> {
+        Ok(("ok".to_string(), 1))
+    }
+}
+
+/// A first attempt parked by a rate limit is enqueued in the past but next
+/// runs in the future: at version 4 the Scheduled tab finds it on the
+/// moved-start list, behind a due backlog it never reads, and the Waiting
+/// tab leaves it out.
+#[silo::test]
+async fn rate_limited_first_attempt_lists_as_scheduled_from_the_moved_start_list() {
+    let (_tmp, shard) =
+        open_temp_shard_with_rate_limiter(std::sync::Arc::new(AlwaysOverLimit)).await;
+    let now = now_ms();
+    let rate_limit = silo::job::GubernatorRateLimit {
+        name: "api".to_string(),
+        unique_key: "listing".to_string(),
+        limit: 1,
+        duration_ms: 3_600_000,
+        hits: 1,
+        algorithm: silo::job::GubernatorAlgorithm::TokenBucket,
+        behavior: 0,
+        retry_policy: silo::job::RateLimitRetryPolicy {
+            initial_backoff_ms: 3_600_000,
+            max_backoff_ms: 3_600_000,
+            backoff_multiplier: 1.0,
+            max_retries: 10,
+        },
+    };
+    shard
+        .enqueue(
+            "-",
+            Some("limited".to_string()),
+            PRIORITIES[1],
+            now - 1_000,
+            None,
+            msgpack_payload(&serde_json::json!({})),
+            vec![silo::job::Limit::RateLimit(rate_limit)],
+            None,
+            "default",
+        )
+        .await
+        .expect("enqueue limited");
+    let tasks = shard
+        .dequeue("worker", "default", 1)
+        .await
+        .expect("dequeue")
+        .tasks;
+    assert!(tasks.is_empty(), "an over-limit job must not lease");
+    poll_until(
+        || async { moved_start_entries(shard.db(), "-").await },
+        |entries| !entries.is_empty(),
+        5_000,
+    )
+    .await;
+    // A due backlog enqueued before the parked job, so the walk from the
+    // newest enqueue time passes the parked job before the backlog.
+    let backlog = 600usize;
+    enqueue_first_attempts(&shard, "due", backlog, |i| now - 10_000 - i as i64).await;
+    assert_moved_start_list_consistent(&shard, "-").await;
+
+    let engine = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("engine");
+    for (status, expected_in) in [("Scheduled", true), ("Waiting", false)] {
+        let query = tab_query("status_kind = $2", false);
+        let params = [utf8("-"), utf8(status), int(1_000), int(0)];
+        let rows = assert_same_as_version_1(&shard, &engine, &query, &params).await;
+        assert_eq!(
+            rows.contains(&"limited".to_string()),
+            expected_in,
+            "{status}: {rows:?}"
+        );
+    }
+    set_version(&shard, MOVED_START_LIST_VERSION).await;
+    let query = tab_query("status_kind = $2", false);
+    let params = [utf8("-"), utf8("Scheduled"), int(1_000), int(0)];
+    assert_eq!(ids(&engine, &query, &params).await, ["limited"]);
 }
