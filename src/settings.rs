@@ -1048,7 +1048,8 @@ fn default_enqueue_time_index_backfill_pause_ms() -> u64 {
 /// jobs created before they existed: the enqueue-time index
 /// (`IDX_ENQUEUE_TIME`, version 1), the status-segmented enqueue-time
 /// index (`IDX_STATUS_ENQUEUE_TIME`, version 2), and the enqueue time
-/// carried in each metadata index entry (`IDX_METADATA`, version 3). The
+/// carried in each metadata index entry (`IDX_METADATA`, version 3), and the
+/// moved-start list (`IDX_MOVED_START`, version 4). The
 /// sweep checkpoints its progress and records the version it completed in a
 /// marker; the query engine serves a listing from an index only on shards
 /// whose marker is at or above that index's version.
@@ -1074,6 +1075,14 @@ pub struct EnqueueTimeIndexBackfillConfig {
     /// metadata entries before this is turned on.
     #[serde(default)]
     pub metadata_index: bool,
+    /// When true, the target version is 4 and the sweep also builds the
+    /// moved-start list, so a Waiting or Scheduled listing reads the
+    /// first-attempt jobs on its side of the clock instead of walking every
+    /// first attempt. Implies `metadata_index`. Defaults to false. Every
+    /// binary that can own a shard must maintain the moved-start list on each
+    /// status transition before this is turned on.
+    #[serde(default)]
+    pub moved_start_list: bool,
     /// Rows the sweep examines per transaction. Defaults to 256.
     #[serde(default = "default_enqueue_time_index_backfill_batch_size")]
     pub batch_size: usize,
@@ -1086,7 +1095,9 @@ pub struct EnqueueTimeIndexBackfillConfig {
 impl EnqueueTimeIndexBackfillConfig {
     /// The listing-index version the sweep drives a shard to.
     pub fn target_version(&self) -> u8 {
-        if self.metadata_index {
+        if self.moved_start_list {
+            crate::job_store_shard::MOVED_START_LIST_VERSION
+        } else if self.metadata_index {
             crate::job_store_shard::METADATA_ENQUEUE_TIME_INDEX_VERSION
         } else if self.status_index {
             crate::job_store_shard::STATUS_ENQUEUE_TIME_INDEX_VERSION
@@ -1102,6 +1113,7 @@ impl Default for EnqueueTimeIndexBackfillConfig {
             enabled: false,
             status_index: false,
             metadata_index: false,
+            moved_start_list: false,
             batch_size: default_enqueue_time_index_backfill_batch_size(),
             pause_ms: default_enqueue_time_index_backfill_pause_ms(),
         }

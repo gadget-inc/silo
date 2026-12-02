@@ -418,6 +418,7 @@ fn enabled(batch_size: usize, pause_ms: u64) -> EnqueueTimeIndexBackfillConfig {
         enabled: true,
         status_index: false,
         metadata_index: false,
+        moved_start_list: false,
         batch_size,
         pause_ms,
     }

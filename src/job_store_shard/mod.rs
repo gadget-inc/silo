@@ -25,7 +25,7 @@ pub use cleanup::{CleanupProgress, CleanupResult};
 pub use drop_tenant_holders::DropTenantStats;
 pub use listing_index_backfill::{
     ENQUEUE_TIME_INDEX_VERSION, ListingIndexBackfillResult, METADATA_ENQUEUE_TIME_INDEX_VERSION,
-    STATUS_ENQUEUE_TIME_INDEX_VERSION,
+    MOVED_START_LIST_VERSION, STATUS_ENQUEUE_TIME_INDEX_VERSION,
 };
 
 pub use counters::{
