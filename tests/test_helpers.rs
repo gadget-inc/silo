@@ -948,3 +948,106 @@ pub fn restore_dir_tree_writable(path: &std::path::Path) {
         }
     }
 }
+
+/// One decoded moved-start list entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MovedStartEntry {
+    pub priority: u8,
+    pub enqueue_time_ms: i64,
+    pub job_id: String,
+    pub next_attempt_starts_after_ms: Option<i64>,
+}
+
+/// A tenant's moved-start list in key order.
+pub async fn moved_start_entries(db: &InstrumentedDb, tenant: &str) -> Vec<MovedStartEntry> {
+    use silo::keys::{
+        StatusEnqueueTimeIndexValue, end_bound, idx_moved_start_tenant_prefix,
+        parse_moved_start_key,
+    };
+    let start = idx_moved_start_tenant_prefix(tenant);
+    let end = end_bound(&start);
+    let mut iter = db.scan::<Vec<u8>, _>(start..end).await.expect("scan");
+    let mut out = Vec::new();
+    while let Some(kv) = iter.next().await.expect("next") {
+        let key = parse_moved_start_key(&kv.key).expect("moved-start key");
+        let value = StatusEnqueueTimeIndexValue::decode(&kv.value).expect("moved-start value");
+        out.push(MovedStartEntry {
+            priority: key.priority,
+            enqueue_time_ms: key.enqueue_time_ms(),
+            job_id: key.job_id,
+            next_attempt_starts_after_ms: value.next_attempt_starts_after_ms,
+        });
+    }
+    out
+}
+
+/// Check a tenant's moved-start list against every job's stored status, and
+/// return the list.
+///
+/// - Every entry is for a job whose status is a moved-start candidate, at
+///   the job's priority and enqueue time, carrying the status's next-attempt
+///   time.
+/// - Every job whose status is listed as of now has an entry. A status
+///   listed now was listed when it was written, since the clock has only
+///   moved forward since.
+pub async fn assert_moved_start_list_consistent(
+    shard: &JobStoreShard,
+    tenant: &str,
+) -> Vec<MovedStartEntry> {
+    use silo::keys::{
+        end_bound, job_info_prefix, moved_start_candidate, moved_start_listed, parse_job_info_key,
+    };
+    let now = now_ms();
+    let entries = moved_start_entries(shard.db(), tenant).await;
+
+    let start = job_info_prefix(tenant);
+    let end = end_bound(&start);
+    let mut iter = shard
+        .db()
+        .scan::<Vec<u8>, _>(start..end)
+        .await
+        .expect("scan jobs");
+    let mut jobs = std::collections::HashMap::new();
+    while let Some(kv) = iter.next().await.expect("next job") {
+        let id = parse_job_info_key(&kv.key).expect("job key").job_id;
+        let view = shard
+            .get_job(tenant, &id)
+            .await
+            .expect("get_job")
+            .expect("job exists");
+        let status = shard.get_job_status(tenant, &id).await.expect("status");
+        jobs.insert(id, (view.enqueue_time_ms(), view.priority(), status));
+    }
+
+    for entry in &entries {
+        let Some((enqueue_time_ms, priority, status)) = jobs.get(&entry.job_id) else {
+            panic!("moved-start entry for a missing job: {entry:?}");
+        };
+        let status = status
+            .as_ref()
+            .unwrap_or_else(|| panic!("moved-start entry for a job without a status: {entry:?}"));
+        assert!(
+            moved_start_candidate(status, *enqueue_time_ms),
+            "moved-start entry for a job that cannot be listed: {entry:?} {status:?}"
+        );
+        assert_eq!(
+            (entry.enqueue_time_ms, entry.priority),
+            (*enqueue_time_ms, *priority),
+            "moved-start entry fields: {entry:?}"
+        );
+        assert_eq!(
+            entry.next_attempt_starts_after_ms, status.next_attempt_starts_after_ms,
+            "moved-start entry value: {entry:?} {status:?}"
+        );
+    }
+    for (id, (enqueue_time_ms, _, status)) in &jobs {
+        let Some(status) = status else { continue };
+        if moved_start_listed(status, *enqueue_time_ms, now) {
+            assert!(
+                entries.iter().any(|e| &e.job_id == id),
+                "{id} is listed as of now but has no moved-start entry: {status:?} enqueued at {enqueue_time_ms}"
+            );
+        }
+    }
+    entries
+}
