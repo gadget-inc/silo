@@ -200,7 +200,7 @@ pub fn status_index_timestamp(status: &JobStatus) -> i64 {
 /// reverse it, so that ascending byte order of the result equals descending
 /// `enqueue_time_ms`. Unlike the status/time index this does not clamp at
 /// zero: enqueue stores the caller's raw `start_at_ms`, which can be negative.
-fn invert_enqueue_time(enqueue_time_ms: i64) -> u64 {
+pub fn invert_enqueue_time(enqueue_time_ms: i64) -> u64 {
     u64::MAX - ((enqueue_time_ms as u64) ^ (1u64 << 63))
 }
 
