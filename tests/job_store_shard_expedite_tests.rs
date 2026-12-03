@@ -1,8 +1,9 @@
 mod test_helpers;
 
-use silo::job::JobStatusKind;
+use silo::job::{ConcurrencyLimit, JobStatusKind, Limit};
 use silo::job_attempt::AttemptOutcome;
-use silo::job_store_shard::JobStoreShardError;
+use silo::job_store_shard::{JobStoreShard, JobStoreShardError};
+use silo::keys::parse_concurrency_request_key;
 use silo::retry::RetryPolicy;
 
 use test_helpers::*;
@@ -995,5 +996,122 @@ async fn expedite_retry_job_uses_o1_lookup() {
             )
             .await
             .expect("report success");
+    });
+}
+
+const FULL_QUEUE_TENANT: &str = "-";
+const FULL_QUEUE_WAITER: &str = "later";
+
+/// Fills a concurrency queue of one with a running job, then expedites a job
+/// scheduled an hour out on the same queue and dequeues until its ticket has
+/// become a request record. Returns the running job's task id.
+async fn expedite_onto_a_full_concurrency_queue(shard: &JobStoreShard) -> String {
+    let now = now_ms();
+    for (id, start_at_ms) in [("holder", now), (FULL_QUEUE_WAITER, now + 3_600_000)] {
+        shard
+            .enqueue(
+                FULL_QUEUE_TENANT,
+                Some(id.to_string()),
+                10u8,
+                start_at_ms,
+                None,
+                test_helpers::msgpack_payload(&serde_json::json!({"id": id})),
+                vec![Limit::Concurrency(ConcurrencyLimit {
+                    key: "q".to_string(),
+                    max_concurrency: 1,
+                })],
+                None,
+                "default",
+            )
+            .await
+            .expect("enqueue");
+    }
+    let mut held = dequeue_task_ids_until(shard, "worker-1", "default", 1).await;
+
+    shard
+        .expedite_job(FULL_QUEUE_TENANT, FULL_QUEUE_WAITER)
+        .await
+        .expect("expedite_job");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while count_concurrency_requests(shard.db()).await == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the expedited ticket never became a request record"
+        );
+        let leased = shard
+            .dequeue("worker-1", "default", 1)
+            .await
+            .expect("dequeue")
+            .tasks;
+        assert!(
+            leased.is_empty(),
+            "the queue is full, so nothing is leasable"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    held.remove(0)
+}
+
+#[silo::test]
+async fn expedited_job_on_a_full_concurrency_queue_runs_when_a_slot_frees() {
+    with_timeout!(60000, {
+        let (_tmp, shard) = open_temp_shard().await;
+        let holder_task_id = expedite_onto_a_full_concurrency_queue(&shard).await;
+
+        // The request is filed at the start time the job status carries.
+        let status = shard
+            .get_job_status(FULL_QUEUE_TENANT, FULL_QUEUE_WAITER)
+            .await
+            .expect("get status")
+            .expect("exists");
+        let (request_key, _) = first_concurrency_request_kv(shard.db())
+            .await
+            .expect("request record");
+        let request = parse_concurrency_request_key(&request_key).expect("request key");
+        assert_eq!(
+            Some(request.start_time_ms as i64),
+            status.next_attempt_starts_after_ms,
+            "the request's start time is the job status's start time"
+        );
+
+        shard
+            .report_attempt_outcome(&holder_task_id, AttemptOutcome::Success { result: vec![] })
+            .await
+            .expect("report success");
+
+        let leased = poll_until(
+            || async {
+                shard
+                    .dequeue("worker-1", "default", 1)
+                    .await
+                    .expect("dequeue")
+                    .tasks
+            },
+            |tasks| !tasks.is_empty(),
+            10_000,
+        )
+        .await;
+        assert_eq!(leased.len(), 1, "the expedited job takes the freed slot");
+        assert_eq!(leased[0].job().id(), FULL_QUEUE_WAITER);
+    });
+}
+
+#[silo::test]
+async fn cancelling_an_expedited_job_waiting_on_a_full_concurrency_queue_removes_its_request() {
+    with_timeout!(60000, {
+        let (_tmp, shard) = open_temp_shard().await;
+        expedite_onto_a_full_concurrency_queue(&shard).await;
+
+        shard
+            .cancel_job(FULL_QUEUE_TENANT, FULL_QUEUE_WAITER)
+            .await
+            .expect("cancel_job");
+
+        assert_eq!(
+            count_concurrency_requests(shard.db()).await,
+            0,
+            "cancel removes the waiting job's request record"
+        );
     });
 }
