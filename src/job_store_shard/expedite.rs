@@ -5,7 +5,7 @@
 
 use slatedb::IsolationLevel;
 
-use crate::codec::decode_task_validated;
+use crate::codec::{decode_task, decode_task_validated, encode_task};
 use crate::fb::silo::fb;
 use crate::job::JobStatusKind;
 use crate::job_store_shard::helpers::{
@@ -14,6 +14,7 @@ use crate::job_store_shard::helpers::{
 };
 use crate::job_store_shard::{JobStoreShard, JobStoreShardError};
 use crate::keys::{job_cancelled_key, job_status_key, task_key};
+use crate::task::Task;
 
 /// Error returned when a job cannot be expedited because it's not in an expeditable state.
 #[derive(Debug, Clone)]
@@ -172,9 +173,20 @@ impl JobStoreShard {
         txn.delete(&old_task_key)?;
 
         // Create new task key with current timestamp (epoch = write time).
-        // Raw byte passthrough: task data is identical, only the key changes
         let new_task_key = task_key(&task_group, now_ms, priority, id, attempt_number, now_ms);
-        txn.put(&new_task_key, decoded.as_bytes())?;
+        let mut task = decode_task(decoded.as_bytes())?;
+        if let Task::RequestTicket { start_time_ms, .. } = &mut task {
+            // A ticket stores its start time in its value as well as its key.
+            // One claimed while its queue is full becomes a request record at
+            // the value's time, so that time moves with the key and the job
+            // status: the grant scanner skips a request that starts after
+            // now, and cancel and reimport look for it at the status's time.
+            *start_time_ms = now_ms;
+            txn.put(&new_task_key, encode_task(&task))?;
+        } else {
+            // No other task stores a start time: only the key changes.
+            txn.put(&new_task_key, decoded.as_bytes())?;
+        }
 
         // Update job status with new start time (keeping same attempt number)
         let new_status = crate::job::JobStatus::scheduled(now_ms, now_ms, attempt_number);
