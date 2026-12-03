@@ -1081,6 +1081,12 @@ pub struct EnqueueTimeIndexBackfillConfig {
     /// first attempt. Implies `metadata_index`. Defaults to false. Every
     /// binary that can own a shard must maintain the moved-start list on each
     /// status transition before this is turned on.
+    ///
+    /// While false, a shard opens at version 3 at most: a version-4 marker is
+    /// rewritten as version 3 and a version-4 sweep's checkpoint is deleted.
+    /// Before running a binary that does not maintain the list, turn this off
+    /// and reopen every shard; turning it on again sweeps each shard back to
+    /// version 4.
     #[serde(default)]
     pub moved_start_list: bool,
     /// Rows the sweep examines per transaction. Defaults to 256.

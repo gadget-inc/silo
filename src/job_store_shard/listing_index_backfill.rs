@@ -24,7 +24,10 @@
 //! next-attempt time is not its enqueue time; a last pass walks the
 //! moved-start list and removes or corrects entries its job's status no
 //! longer calls for. A shard already at version 3 starts at the version-4
-//! passes.
+//! passes. A shard opened with the `moved_start_list` setting off holds
+//! version 3 at most: a version-4 marker is rewritten as version 3 and a
+//! version-4 checkpoint is deleted, so the next sweep to version 4 runs both
+//! of its passes in full.
 //!
 //! Enumeration runs outside any transaction (a transactional scan would
 //! register the whole range in the read set and abort on every busy tenant);
@@ -269,14 +272,58 @@ impl JobStoreShard {
 
     /// Load the persisted completion marker into the in-memory version. A
     /// marker with an empty value records version 1.
+    ///
+    /// With the `moved_start_list` setting off, the shard's owner does not
+    /// vouch that the moved-start list is maintained, so the marker and the
+    /// checkpoint give up what depends on it; see
+    /// [`Self::withdraw_moved_start_list`].
     pub(crate) async fn load_listing_index_version(&self) -> Result<(), JobStoreShardError> {
-        let version = self
+        let mut version = self
             .db
             .get(&enqueue_time_index_backfill_complete_key())
             .await?
             .map_or(0, |value| decode_marker_version(&value));
+        if !self.enqueue_time_index_backfill.moved_start_list {
+            version = self.withdraw_moved_start_list(version).await?;
+        }
         self.listing_index_version.store(version, Ordering::Release);
         Ok(())
+    }
+
+    /// Rewrite a marker at [`MOVED_START_LIST_VERSION`] as
+    /// [`METADATA_ENQUEUE_TIME_INDEX_VERSION`] and delete a version-4 sweep's
+    /// checkpoint, returning the version the shard is left at. Entries can
+    /// go missing or stale while the list is not maintained, on either side
+    /// of a checkpoint, so the next sweep to version 4 walks both of its
+    /// passes from the start.
+    async fn withdraw_moved_start_list(&self, version: u8) -> Result<u8, JobStoreShardError> {
+        let progress_key = enqueue_time_index_backfill_progress_key();
+        let checkpointed = self.db.get(&progress_key).await?.is_some_and(|data| {
+            serde_json::from_slice::<BackfillProgress>(&data)
+                .is_ok_and(|progress| progress.version >= MOVED_START_LIST_VERSION)
+        });
+        let marked = version >= MOVED_START_LIST_VERSION;
+        if !marked && !checkpointed {
+            return Ok(version);
+        }
+        let mut batch = slatedb::WriteBatch::new();
+        if marked {
+            batch.put(
+                enqueue_time_index_backfill_complete_key(),
+                [METADATA_ENQUEUE_TIME_INDEX_VERSION],
+            );
+        }
+        if checkpointed {
+            batch.delete(progress_key);
+        }
+        self.db.write(batch).await?;
+        info!(
+            shard = %self.name,
+            marker_version = version,
+            checkpointed,
+            "listing index: moved_start_list is off; withdrew the moved-start list's marker and checkpoint"
+        );
+        Ok(version.min(METADATA_ENQUEUE_TIME_INDEX_VERSION))
     }
 
     /// Run the sweep to `target_version` (or until the shard starts closing),

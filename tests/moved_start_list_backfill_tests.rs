@@ -38,6 +38,14 @@ fn moved_start_sweep(enabled: bool) -> EnqueueTimeIndexBackfillConfig {
     }
 }
 
+/// The sweep's settings with `moved_start_list` off: its target is version 3.
+fn moved_start_setting_off() -> EnqueueTimeIndexBackfillConfig {
+    EnqueueTimeIndexBackfillConfig {
+        moved_start_list: false,
+        ..moved_start_sweep(true)
+    }
+}
+
 async fn open_shard_with_range(
     path: &std::path::Path,
     range: ShardRange,
@@ -124,6 +132,31 @@ async fn strip_moved_start(db: &InstrumentedDb, tenant: &str) {
         .expect("delete entry");
     }
     assert!(moved_start_entries(db, tenant).await.is_empty());
+}
+
+/// Store a version-4 sweep checkpoint in the `MovedStart` pass, just after
+/// `entry`'s `ScheduledFirst` key.
+async fn plant_moved_start_checkpoint(db: &InstrumentedDb, entry: &MovedStartEntry) {
+    let last_key = idx_status_enqueue_time_key(
+        TENANT,
+        ListingSegment::ScheduledFirst,
+        PRIORITY,
+        entry.enqueue_time_ms,
+        &entry.job_id,
+    );
+    let checkpoint = serde_json::json!({
+        "version": MOVED_START_LIST_VERSION,
+        "pass": "MovedStart",
+        "last_key": hex::encode(last_key),
+        "rows_scanned": 0,
+        "rows_written": 0,
+    });
+    db.put(
+        enqueue_time_index_backfill_progress_key(),
+        serde_json::to_vec(&checkpoint).expect("encode"),
+    )
+    .await
+    .expect("plant checkpoint");
 }
 
 async fn marker_version(db: &InstrumentedDb) -> Option<Vec<u8>> {
@@ -313,15 +346,7 @@ async fn split_child_sweep_lists_only_in_range_tenants() {
 #[silo::test]
 async fn sweep_resumes_after_its_checkpoint_in_the_moved_start_pass() {
     let (_tmp, shard) = open_temp_shard().await;
-    enqueue_future(&shard, TENANT, "job", 6).await;
-    for i in 0..6 {
-        shard
-            .expedite_job(TENANT, &format!("job-{i:03}"))
-            .await
-            .expect("expedite");
-    }
-    let expected = assert_moved_start_list_consistent(&shard, TENANT).await;
-    assert_eq!(expected.len(), 6);
+    let expected = seed_expedited(&shard).await;
     strip_moved_start(shard.db(), TENANT).await;
     shard
         .set_listing_index_version(METADATA_ENQUEUE_TIME_INDEX_VERSION)
@@ -329,29 +354,7 @@ async fn sweep_resumes_after_its_checkpoint_in_the_moved_start_pass() {
         .expect("set marker");
 
     // Newest enqueue first: the checkpoint sits on the third entry.
-    let third = &expected[2];
-    let last_key = idx_status_enqueue_time_key(
-        TENANT,
-        ListingSegment::ScheduledFirst,
-        PRIORITY,
-        third.enqueue_time_ms,
-        &third.job_id,
-    );
-    let checkpoint = serde_json::json!({
-        "version": MOVED_START_LIST_VERSION,
-        "pass": "MovedStart",
-        "last_key": hex::encode(last_key),
-        "rows_scanned": 0,
-        "rows_written": 0,
-    });
-    shard
-        .db()
-        .put(
-            enqueue_time_index_backfill_progress_key(),
-            serde_json::to_vec(&checkpoint).expect("encode"),
-        )
-        .await
-        .expect("plant checkpoint");
+    plant_moved_start_checkpoint(shard.db(), &expected[2]).await;
 
     let result = shard
         .backfill_listing_index(MOVED_START_LIST_VERSION, 2, Duration::ZERO)
@@ -361,5 +364,109 @@ async fn sweep_resumes_after_its_checkpoint_in_the_moved_start_pass() {
     assert_eq!(
         moved_start_entries(shard.db(), TENANT).await,
         expected[3..].to_vec()
+    );
+}
+
+/// Six expedited first attempts an hour out, with the list they call for.
+async fn seed_expedited(shard: &JobStoreShard) -> Vec<MovedStartEntry> {
+    enqueue_future(shard, TENANT, "job", 6).await;
+    for i in 0..6 {
+        shard
+            .expedite_job(TENANT, &format!("job-{i:03}"))
+            .await
+            .expect("expedite");
+    }
+    let expected = assert_moved_start_list_consistent(shard, TENANT).await;
+    assert_eq!(expected.len(), 6);
+    expected
+}
+
+async fn wait_for_version(shard: &JobStoreShard, version: u8) {
+    poll_until(
+        || async { shard.listing_index_version() },
+        |v| *v == version,
+        10_000,
+    )
+    .await;
+    assert_eq!(shard.listing_index_version(), version);
+}
+
+/// A version-4 shard opened with the setting off drops to version 3, so its
+/// listings stop reading a list that an owner without the setting does not
+/// vouch for. Opened with the setting on, it sweeps to version 4 again, and
+/// the sweep restores the entries that went missing and removes the one that
+/// was left behind while the setting was off.
+#[silo::test]
+async fn opening_with_the_setting_off_lowers_a_version_4_marker_until_the_next_sweep() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shard = open_shard_at(tmp.path(), moved_start_sweep(true)).await;
+    let expected = seed(&shard, TENANT).await;
+    wait_for_version(&shard, MOVED_START_LIST_VERSION).await;
+    shard.close().await.expect("close");
+
+    let shard = open_shard_at(tmp.path(), moved_start_setting_off()).await;
+    assert_eq!(
+        shard.listing_index_version(),
+        METADATA_ENQUEUE_TIME_INDEX_VERSION
+    );
+    assert!(!shard.moved_start_list_complete());
+    assert_eq!(
+        marker_version(shard.db()).await,
+        Some(vec![METADATA_ENQUEUE_TIME_INDEX_VERSION])
+    );
+    strip_moved_start(shard.db(), TENANT).await;
+    shard
+        .db()
+        .put(
+            idx_moved_start_key(TENANT, PRIORITY, now_ms() + HOUR_MS, "ghost"),
+            StatusEnqueueTimeIndexValue {
+                next_attempt_starts_after_ms: Some(1),
+            }
+            .encode(),
+        )
+        .await
+        .expect("plant orphan");
+    shard.close().await.expect("close");
+
+    let shard = open_shard_at(tmp.path(), moved_start_sweep(true)).await;
+    wait_for_version(&shard, MOVED_START_LIST_VERSION).await;
+    assert_eq!(
+        assert_moved_start_list_consistent(&shard, TENANT).await,
+        expected
+    );
+}
+
+/// A version-4 sweep's checkpoint does not survive an open with the setting
+/// off: entries before it can go missing while the list is not maintained,
+/// so the next sweep to version 4 walks from the start.
+#[silo::test]
+async fn opening_with_the_setting_off_discards_a_version_4_checkpoint() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shard = open_shard_at(tmp.path(), Default::default()).await;
+    let expected = seed_expedited(&shard).await;
+    strip_moved_start(shard.db(), TENANT).await;
+    shard
+        .set_listing_index_version(METADATA_ENQUEUE_TIME_INDEX_VERSION)
+        .await
+        .expect("set marker");
+    plant_moved_start_checkpoint(shard.db(), &expected[2]).await;
+    shard.close().await.expect("close");
+
+    let shard = open_shard_at(tmp.path(), moved_start_setting_off()).await;
+    assert_eq!(
+        shard
+            .db()
+            .get(&enqueue_time_index_backfill_progress_key())
+            .await
+            .expect("get checkpoint"),
+        None
+    );
+    shard.close().await.expect("close");
+
+    let shard = open_shard_at(tmp.path(), moved_start_sweep(true)).await;
+    wait_for_version(&shard, MOVED_START_LIST_VERSION).await;
+    assert_eq!(
+        assert_moved_start_list_consistent(&shard, TENANT).await,
+        expected
     );
 }
