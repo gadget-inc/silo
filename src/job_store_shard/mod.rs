@@ -25,7 +25,7 @@ pub use cleanup::{CleanupProgress, CleanupResult};
 pub use drop_tenant_holders::DropTenantStats;
 pub use listing_index_backfill::{
     ENQUEUE_TIME_INDEX_VERSION, ListingIndexBackfillResult, METADATA_ENQUEUE_TIME_INDEX_VERSION,
-    STATUS_ENQUEUE_TIME_INDEX_VERSION,
+    MOVED_START_LIST_VERSION, STATUS_ENQUEUE_TIME_INDEX_VERSION,
 };
 
 pub use counters::{
@@ -2004,6 +2004,15 @@ impl JobStoreShard {
         // The status-segmented entry sits under the stored status; without a
         // status record it could be in any segment, so every candidate goes.
         if let Some((enqueue_time_ms, priority)) = job_fields {
+            // Only a Scheduled job has a moved-start entry and only a
+            // terminal job is deleted, so this clears an entry a binary that
+            // did not maintain the list left behind.
+            batch.delete(crate::keys::idx_moved_start_key(
+                tenant,
+                priority,
+                enqueue_time_ms,
+                id,
+            ));
             match status.as_ref() {
                 Some(status) => batch.delete(idx_status_enqueue_time_key(
                     tenant,

@@ -34,6 +34,7 @@ fn sweep_config(enabled: bool, metadata_index: bool) -> EnqueueTimeIndexBackfill
         enabled,
         status_index: true,
         metadata_index,
+        moved_start_list: false,
         batch_size: 4,
         pause_ms: 0,
     }

@@ -2,7 +2,8 @@
 //! the enqueue-time index (`IDX_ENQUEUE_TIME`, version 1), the
 //! status-segmented enqueue-time index (`IDX_STATUS_ENQUEUE_TIME`, version
 //! 2), and the enqueue time carried in each metadata index entry's value
-//! (`IDX_METADATA`, version 3).
+//! (`IDX_METADATA`, version 3), and the moved-start list (`IDX_MOVED_START`,
+//! version 4).
 //!
 //! A completion marker, mirrored by an in-memory version, records the highest
 //! version the sweep has completed; each query path requires its index's
@@ -17,7 +18,16 @@
 //! version-3 sweep's jobs pass also rewrites each of the job's metadata
 //! entries whose value lacks the job's enqueue time or whose TTL differs
 //! from `JOB_INFO`'s, and a third pass walks the metadata index and removes
-//! entries whose job is gone.
+//! entries whose job is gone. The version-4 sweep walks the `ScheduledFirst`
+//! segment of every in-range tenant in the status-segmented index, key and
+//! value only, and writes the moved-start entry of each job whose entry's
+//! next-attempt time is not its enqueue time; a last pass walks the
+//! moved-start list and removes or corrects entries its job's status no
+//! longer calls for. A shard already at version 3 starts at the version-4
+//! passes. A shard opened with the `moved_start_list` setting off holds
+//! version 3 at most: a version-4 marker is rewritten as version 3 and a
+//! version-4 checkpoint is deleted, so the next sweep to version 4 runs both
+//! of its passes in full.
 //!
 //! Enumeration runs outside any transaction (a transactional scan would
 //! register the whole range in the read set and abort on every busy tenant);
@@ -47,10 +57,11 @@ use crate::job_store_shard::{JobStoreShard, JobStoreShardError, shard_name_jitte
 use crate::keys::{
     MetadataIndexValue, StatusEnqueueTimeIndexValue, end_bound,
     enqueue_time_index_backfill_complete_key, enqueue_time_index_backfill_progress_key,
-    idx_enqueue_time_key, idx_metadata_key, idx_status_enqueue_time_candidate_keys,
-    idx_status_enqueue_time_key, job_info_key, job_status_key, jobs_prefix,
-    parse_enqueue_time_index_key, parse_job_info_key, parse_metadata_index_key,
-    parse_status_enqueue_time_index_key, prefix,
+    idx_enqueue_time_key, idx_metadata_key, idx_moved_start_key,
+    idx_status_enqueue_time_candidate_keys, idx_status_enqueue_time_key,
+    idx_status_enqueue_time_tenant_prefix, job_info_key, job_status_key, jobs_prefix,
+    moved_start_listed, parse_enqueue_time_index_key, parse_job_info_key, parse_metadata_index_key,
+    parse_moved_start_key, parse_status_enqueue_time_index_key, prefix,
 };
 
 /// The listing-index version at which the enqueue-time index covers every
@@ -65,6 +76,12 @@ pub const STATUS_ENQUEUE_TIME_INDEX_VERSION: u8 = 2;
 /// entry on the shard carries its job's enqueue time and points at a job
 /// that exists.
 pub const METADATA_ENQUEUE_TIME_INDEX_VERSION: u8 = 3;
+
+/// The listing-index version at which, in addition, the moved-start list
+/// holds an entry for every job [`moved_start_listed`] calls for, so a
+/// listing split at a moment may read the `ScheduledFirst` segment from one
+/// side of it.
+pub const MOVED_START_LIST_VERSION: u8 = 4;
 
 /// Upper bound on the deterministic delay before a shard's background sweep
 /// starts, so shards opening together do not scan in lockstep.
@@ -90,6 +107,13 @@ enum BackfillPass {
     /// Every in-range metadata index entry: remove entries whose `JOB_INFO`
     /// is gone.
     MetadataOrphans,
+    /// Every in-range `ScheduledFirst` entry of the status-segmented index,
+    /// skipping each tenant's other segments: write the moved-start entry of
+    /// each job whose status calls for one.
+    MovedStart,
+    /// Every in-range moved-start entry: remove or correct entries whose
+    /// job's status no longer calls for them.
+    MovedStartOrphans,
 }
 
 impl BackfillPass {
@@ -102,7 +126,24 @@ impl BackfillPass {
             }
             Self::Orphans => (target_version >= METADATA_ENQUEUE_TIME_INDEX_VERSION)
                 .then_some(Self::MetadataOrphans),
-            Self::MetadataOrphans => None,
+            Self::MetadataOrphans => {
+                (target_version >= MOVED_START_LIST_VERSION).then_some(Self::MovedStart)
+            }
+            Self::MovedStart => Some(Self::MovedStartOrphans),
+            Self::MovedStartOrphans => None,
+        }
+    }
+
+    /// The pass a sweep from `current_version` to `target_version` starts
+    /// at. The version-4 passes only read the indexes versions 2 and 3
+    /// complete, so a shard already at version 3 skips the earlier passes.
+    fn first(current_version: u8, target_version: u8) -> Self {
+        if current_version >= METADATA_ENQUEUE_TIME_INDEX_VERSION
+            && target_version >= MOVED_START_LIST_VERSION
+        {
+            Self::MovedStart
+        } else {
+            Self::Jobs
         }
     }
 }
@@ -129,10 +170,12 @@ struct BackfillProgress {
 }
 
 impl BackfillProgress {
-    fn fresh(version: u8) -> Self {
+    /// A checkpoint at the start of a sweep from `current_version` to
+    /// `version`.
+    fn fresh(version: u8, current_version: u8) -> Self {
         Self {
             version,
-            pass: BackfillPass::Jobs,
+            pass: BackfillPass::first(current_version, version),
             last_key: None,
             rows_scanned: 0,
             rows_written: 0,
@@ -206,6 +249,14 @@ impl JobStoreShard {
         self.listing_index_version() >= STATUS_ENQUEUE_TIME_INDEX_VERSION
     }
 
+    /// Whether this shard's moved-start list holds every entry
+    /// [`moved_start_listed`] calls for, so a listing split at a moment may
+    /// read the `ScheduledFirst` segment from one side of it and take the
+    /// rest from the list.
+    pub fn moved_start_list_complete(&self) -> bool {
+        self.listing_index_version() >= MOVED_START_LIST_VERSION
+    }
+
     /// Set the completion marker to `version` directly, bypassing the sweep;
     /// version 0 clears it.
     pub async fn set_listing_index_version(&self, version: u8) -> Result<(), JobStoreShardError> {
@@ -221,14 +272,58 @@ impl JobStoreShard {
 
     /// Load the persisted completion marker into the in-memory version. A
     /// marker with an empty value records version 1.
+    ///
+    /// With the `moved_start_list` setting off, the shard's owner does not
+    /// vouch that the moved-start list is maintained, so the marker and the
+    /// checkpoint give up what depends on it; see
+    /// [`Self::withdraw_moved_start_list`].
     pub(crate) async fn load_listing_index_version(&self) -> Result<(), JobStoreShardError> {
-        let version = self
+        let mut version = self
             .db
             .get(&enqueue_time_index_backfill_complete_key())
             .await?
             .map_or(0, |value| decode_marker_version(&value));
+        if !self.enqueue_time_index_backfill.moved_start_list {
+            version = self.withdraw_moved_start_list(version).await?;
+        }
         self.listing_index_version.store(version, Ordering::Release);
         Ok(())
+    }
+
+    /// Rewrite a marker at [`MOVED_START_LIST_VERSION`] as
+    /// [`METADATA_ENQUEUE_TIME_INDEX_VERSION`] and delete a version-4 sweep's
+    /// checkpoint, returning the version the shard is left at. Entries can
+    /// go missing or stale while the list is not maintained, on either side
+    /// of a checkpoint, so the next sweep to version 4 walks both of its
+    /// passes from the start.
+    async fn withdraw_moved_start_list(&self, version: u8) -> Result<u8, JobStoreShardError> {
+        let progress_key = enqueue_time_index_backfill_progress_key();
+        let checkpointed = self.db.get(&progress_key).await?.is_some_and(|data| {
+            serde_json::from_slice::<BackfillProgress>(&data)
+                .is_ok_and(|progress| progress.version >= MOVED_START_LIST_VERSION)
+        });
+        let marked = version >= MOVED_START_LIST_VERSION;
+        if !marked && !checkpointed {
+            return Ok(version);
+        }
+        let mut batch = slatedb::WriteBatch::new();
+        if marked {
+            batch.put(
+                enqueue_time_index_backfill_complete_key(),
+                [METADATA_ENQUEUE_TIME_INDEX_VERSION],
+            );
+        }
+        if checkpointed {
+            batch.delete(progress_key);
+        }
+        self.db.write(batch).await?;
+        info!(
+            shard = %self.name,
+            marker_version = version,
+            checkpointed,
+            "listing index: moved_start_list is off; withdrew the moved-start list's marker and checkpoint"
+        );
+        Ok(version.min(METADATA_ENQUEUE_TIME_INDEX_VERSION))
     }
 
     /// Run the sweep to `target_version` (or until the shard starts closing),
@@ -244,7 +339,7 @@ impl JobStoreShard {
         let batch_size = batch_size.max(1);
         if self.listing_index_version() >= target_version {
             return Ok(Self::backfill_result(
-                &BackfillProgress::fresh(target_version),
+                &BackfillProgress::fresh(target_version, target_version),
                 true,
                 false,
             ));
@@ -430,6 +525,14 @@ impl JobStoreShard {
                 vec![prefix::IDX_METADATA],
                 end_bound(&[prefix::IDX_METADATA]),
             ),
+            BackfillPass::MovedStart => (
+                vec![prefix::IDX_STATUS_ENQUEUE_TIME],
+                end_bound(&[prefix::IDX_STATUS_ENQUEUE_TIME]),
+            ),
+            BackfillPass::MovedStartOrphans => (
+                vec![prefix::IDX_MOVED_START],
+                end_bound(&[prefix::IDX_MOVED_START]),
+            ),
         };
         let start = match &progress.last_key {
             Some(last) => {
@@ -443,7 +546,7 @@ impl JobStoreShard {
             None => range_start,
         };
 
-        let mut iter = self.db.scan::<Vec<u8>, _>(start..range_end).await?;
+        let mut iter = self.db.scan::<Vec<u8>, _>(start..range_end.clone()).await?;
         let walk_limit = batch_size.saturating_mul(WALK_MULTIPLIER);
         let mut batch = BackfillBatch {
             candidates: Vec::with_capacity(batch_size),
@@ -461,6 +564,39 @@ impl JobStoreShard {
             };
             walked += 1;
             batch.last_walked_key = Some(kv.key.to_vec());
+            if progress.pass == BackfillPass::MovedStart {
+                // A tenant's `ScheduledFirst` segment sorts first among its
+                // segments, so the first other key, or any key of a tenant
+                // outside the range, ends the tenant: the walk seeks past it.
+                let Some(key) = parse_status_enqueue_time_index_key(&kv.key) else {
+                    warn!(
+                        shard = %self.name,
+                        pass = ?progress.pass,
+                        key = %hex::encode(&kv.key),
+                        "listing index backfill: unparseable key"
+                    );
+                    continue;
+                };
+                if key.segment != ListingSegment::ScheduledFirst
+                    || !self.range.contains_tenant(&key.tenant)
+                {
+                    let seek = end_bound(&idx_status_enqueue_time_tenant_prefix(&key.tenant));
+                    iter = self.db.scan::<Vec<u8>, _>(seek..range_end.clone()).await?;
+                    continue;
+                }
+                // Only an entry whose next attempt is not at its enqueue
+                // time can call for a moved-start entry.
+                let next = StatusEnqueueTimeIndexValue::decode(&kv.value)
+                    .and_then(|value| value.next_attempt_starts_after_ms);
+                if next != Some(key.enqueue_time_ms()) {
+                    batch.candidates.push(Candidate {
+                        key: kv.key.to_vec(),
+                        tenant: key.tenant,
+                        job_id: key.job_id,
+                    });
+                }
+                continue;
+            }
             let Some((tenant, job_id)) = Self::backfill_candidate_identity(progress.pass, &kv.key)
             else {
                 warn!(
@@ -498,6 +634,12 @@ impl JobStoreShard {
             },
             BackfillPass::MetadataOrphans => {
                 parse_metadata_index_key(key).map(|p| (p.tenant, p.job_id))
+            }
+            BackfillPass::MovedStart => {
+                parse_status_enqueue_time_index_key(key).map(|p| (p.tenant, p.job_id))
+            }
+            BackfillPass::MovedStartOrphans => {
+                parse_moved_start_key(key).map(|p| (p.tenant, p.job_id))
             }
         }
     }
@@ -547,6 +689,10 @@ impl JobStoreShard {
                 }
                 BackfillPass::Orphans | BackfillPass::MetadataOrphans => {
                     Self::remove_orphan_entry(&txn, candidate).await?
+                }
+                BackfillPass::MovedStart | BackfillPass::MovedStartOrphans => {
+                    self.reconcile_moved_start_entry(&txn, progress.pass, candidate)
+                        .await?
                 }
             };
             if changed {
@@ -673,6 +819,83 @@ impl JobStoreShard {
         Ok(changed)
     }
 
+    /// Make the moved-start key named by the candidate match the job's
+    /// status: an entry carrying the status's next-attempt time when
+    /// [`moved_start_listed`] calls for one now, no entry otherwise. The
+    /// candidate is a `ScheduledFirst` entry of the status-segmented index
+    /// in the `MovedStart` pass and a moved-start entry in the
+    /// `MovedStartOrphans` pass; either key carries the job's priority and
+    /// enqueue time. A key whose fields are not the job's, or whose job is
+    /// gone, has its entry removed.
+    async fn reconcile_moved_start_entry(
+        &self,
+        txn: &crate::instrumented_db::InstrumentedDbTransaction,
+        pass: BackfillPass,
+        candidate: &Candidate,
+    ) -> Result<bool, JobStoreShardError> {
+        let fields = match pass {
+            BackfillPass::MovedStart => parse_status_enqueue_time_index_key(&candidate.key)
+                .map(|key| (key.enqueue_time_ms(), key.priority)),
+            _ => parse_moved_start_key(&candidate.key)
+                .map(|key| (key.enqueue_time_ms(), key.priority)),
+        };
+        let Some((enqueue_time_ms, priority)) = fields else {
+            return Ok(false);
+        };
+        let tenant = candidate.tenant.as_str();
+        let job_id = candidate.job_id.as_str();
+
+        let status = match txn.get(&job_status_key(tenant, job_id)).await? {
+            Some(raw) => match decode_job_status_owned(&raw) {
+                Ok(status) => Some(status),
+                Err(e) => {
+                    warn!(
+                        shard = %self.name,
+                        tenant = %tenant,
+                        job_id = %job_id,
+                        error = %e,
+                        "listing index backfill: undecodable JOB_STATUS, leaving its moved-start entry"
+                    );
+                    return Ok(false);
+                }
+            },
+            None => None,
+        };
+        let job_fields = match status.as_ref().and_then(|status| status.job_fields()) {
+            Some(fields) => Some(fields),
+            None if status.is_some() => match txn.get(&job_info_key(tenant, job_id)).await? {
+                Some(raw) => JobView::new(raw)
+                    .ok()
+                    .map(|view| (view.enqueue_time_ms(), view.priority())),
+                None => None,
+            },
+            None => None,
+        };
+        let now_ms = crate::job_store_shard::helpers::now_epoch_ms();
+        let desired = status
+            .as_ref()
+            .filter(|status| {
+                job_fields == Some((enqueue_time_ms, priority))
+                    && moved_start_listed(status, enqueue_time_ms, now_ms)
+            })
+            .map(|status| StatusEnqueueTimeIndexValue::for_status(status).encode());
+
+        let key = idx_moved_start_key(tenant, priority, enqueue_time_ms, job_id);
+        let current = txn.get(&key).await?;
+        match (desired, current) {
+            (Some(value), Some(current)) if current.as_ref() == value.as_slice() => Ok(false),
+            (Some(value), _) => {
+                txn.put(&key, &value)?;
+                Ok(true)
+            }
+            (None, Some(_)) => {
+                txn.delete(&key)?;
+                Ok(true)
+            }
+            (None, None) => Ok(false),
+        }
+    }
+
     /// Delete the index entry when its job's `JOB_INFO` is gone.
     async fn remove_orphan_entry(
         txn: &crate::instrumented_db::InstrumentedDbTransaction,
@@ -700,7 +923,10 @@ impl JobStoreShard {
             .get(&enqueue_time_index_backfill_progress_key())
             .await?
         else {
-            return Ok(BackfillProgress::fresh(target_version));
+            return Ok(BackfillProgress::fresh(
+                target_version,
+                self.listing_index_version(),
+            ));
         };
         let stored: BackfillProgress = serde_json::from_slice(&data)?;
         if stored.version != target_version {
@@ -710,7 +936,10 @@ impl JobStoreShard {
                 target_version,
                 "listing index backfill: discarding checkpoint from another target"
             );
-            return Ok(BackfillProgress::fresh(target_version));
+            return Ok(BackfillProgress::fresh(
+                target_version,
+                self.listing_index_version(),
+            ));
         }
         Ok(stored)
     }

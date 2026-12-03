@@ -2061,7 +2061,8 @@ fn metadata_index_stream(
     }
 }
 
-/// One decoded status-segmented enqueue-time index entry.
+/// One decoded listing entry: a status-segmented enqueue-time index entry,
+/// or a moved-start entry read as the `ScheduledFirst` row it stands beside.
 struct ListingRow {
     inverted_enqueue_time: u64,
     job_id: String,
@@ -2071,15 +2072,111 @@ struct ListingRow {
     next_attempt_starts_after_ms: Option<i64>,
 }
 
+/// The index a listing range reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListingSource {
+    /// The status-segmented enqueue-time index.
+    Segments,
+    /// The moved-start list, whose entries are `ScheduledFirst` jobs.
+    MovedStart,
+}
+
+impl ListingSource {
+    /// The row an entry of this source's range lists, or `None` for an entry
+    /// whose key or value does not parse.
+    fn decode(self, key: &[u8], value: &[u8]) -> Option<ListingRow> {
+        let next_attempt_starts_after_ms =
+            crate::keys::StatusEnqueueTimeIndexValue::decode(value)?.next_attempt_starts_after_ms;
+        match self {
+            ListingSource::Segments => {
+                let key = crate::keys::parse_status_enqueue_time_index_key(key)
+                    .filter(|p| !p.job_id.is_empty())?;
+                Some(ListingRow {
+                    inverted_enqueue_time: key.inverted_enqueue_time,
+                    enqueue_time_ms: key.enqueue_time_ms(),
+                    job_id: key.job_id,
+                    segment: key.segment,
+                    priority: key.priority,
+                    next_attempt_starts_after_ms,
+                })
+            }
+            ListingSource::MovedStart => {
+                let key =
+                    crate::keys::parse_moved_start_key(key).filter(|p| !p.job_id.is_empty())?;
+                Some(ListingRow {
+                    inverted_enqueue_time: key.inverted_enqueue_time,
+                    enqueue_time_ms: key.enqueue_time_ms(),
+                    job_id: key.job_id,
+                    segment: ListingSegment::ScheduledFirst,
+                    priority: key.priority,
+                    next_attempt_starts_after_ms,
+                })
+            }
+        }
+    }
+}
+
+/// The ranges one `(segment, priority)` arm reads.
+///
+/// A first attempt's next attempt is normally at its enqueue time, so under
+/// a clock split a `ScheduledFirst` arm on a shard whose moved-start list is
+/// complete reads only the part of the segment whose enqueue times fall on
+/// the split's side of `now_ms`, plus the moved-start entries enqueued on the
+/// other side: for Waiting, the jobs enqueued at or before `now_ms` and the
+/// listed jobs enqueued after it; for Scheduled, the reverse. A job whose two
+/// times fall on opposite sides of `now_ms` has a moved-start entry (see
+/// [`crate::keys::moved_start_listed`]), so the two ranges together hold every
+/// row the split keeps, each once; the split still filters every row read.
+/// Every other arm reads its whole range.
+///
+/// Membership is decided against the writer's clock, so this holds while
+/// `now_ms` is not earlier than the clock that wrote a job's status. A reader
+/// whose clock trails a writer's can miss, for the size of that lag, a job
+/// whose next attempt falls inside it.
+fn listing_arm_ranges(
+    tenant: &str,
+    segment: ListingSegment,
+    priority: u8,
+    split: ClockSplit,
+    moved_start_list: bool,
+    now_ms: i64,
+) -> Vec<(ListingSource, KeyRange)> {
+    use crate::keys;
+    let arm = keys::idx_status_enqueue_time_priority_prefix(tenant, segment, priority);
+    let arm_end = keys::end_bound(&arm);
+    if segment != ListingSegment::ScheduledFirst || !moved_start_list {
+        return vec![(ListingSource::Segments, (arm, arm_end))];
+    }
+    let arm_bound =
+        keys::idx_status_enqueue_time_priority_time_bound(tenant, segment, priority, now_ms);
+    let moved = keys::idx_moved_start_priority_prefix(tenant, priority);
+    let moved_bound = keys::idx_moved_start_priority_time_bound(tenant, priority, now_ms);
+    match split {
+        ClockSplit::None => vec![(ListingSource::Segments, (arm, arm_end))],
+        ClockSplit::Waiting => vec![
+            (ListingSource::Segments, (arm_bound, arm_end)),
+            (ListingSource::MovedStart, (moved, moved_bound)),
+        ],
+        ClockSplit::Future => {
+            let moved_end = keys::end_bound(&moved);
+            vec![
+                (ListingSource::Segments, (arm, arm_bound)),
+                (ListingSource::MovedStart, (moved_bound, moved_end)),
+            ]
+        }
+    }
+}
+
 /// Rows the first chunk of an arm pulls; later chunks double up to the
 /// batch size, so a small limit reads few keys per arm and a long listing
 /// amortizes its cursor calls.
 const LISTING_ARM_INITIAL_CHUNK: usize = 16;
 
-/// One `(segment, priority)` range of the status-segmented index, pulled in
-/// growing chunks. Every key the cursor pulls counts toward the scanned-keys
-/// metric.
+/// One range of a `(segment, priority)` arm (see [`listing_arm_ranges`]),
+/// pulled in growing chunks. Every key the cursor pulls counts toward the
+/// scanned-keys metric.
 struct ListingArm {
+    source: ListingSource,
     cursor: crate::job_store_shard::scan::RangeScanCursor,
     buffer: VecDeque<ListingRow>,
     chunk: usize,
@@ -2104,24 +2201,11 @@ impl ListingArm {
             self.exhausted = true;
             return Ok(());
         }
-        for kv in &chunk {
-            let Some(key) = crate::keys::parse_status_enqueue_time_index_key(&kv.key)
-                .filter(|p| !p.job_id.is_empty())
-            else {
-                continue;
-            };
-            let Some(value) = crate::keys::StatusEnqueueTimeIndexValue::decode(&kv.value) else {
-                continue;
-            };
-            self.buffer.push_back(ListingRow {
-                inverted_enqueue_time: key.inverted_enqueue_time,
-                enqueue_time_ms: key.enqueue_time_ms(),
-                job_id: key.job_id,
-                segment: key.segment,
-                priority: key.priority,
-                next_attempt_starts_after_ms: value.next_attempt_starts_after_ms,
-            });
-        }
+        self.buffer.extend(
+            chunk
+                .iter()
+                .filter_map(|kv| self.source.decode(&kv.key, &kv.value)),
+        );
         self.chunk = (self.chunk * 2).min(batch_size.max(1));
         Ok(())
     }
@@ -2213,20 +2297,24 @@ fn status_enqueue_time_index_stream(
         if let Some(metrics) = &shard.metrics {
             metrics.record_query_listing_index_arms(shard.name(), arm_keys.len() as u64);
         }
+        let moved_start_list = shard.moved_start_list_complete();
         let mut arms: Vec<ListingArm> = Vec::with_capacity(arm_keys.len());
         for (segment, priority) in arm_keys {
-            let start = crate::keys::idx_status_enqueue_time_priority_prefix(&tenant, segment, priority);
-            let end = crate::keys::end_bound(&start);
-            let cursor = shard
-                .open_range_cursor(start, end, &crate::scan_options())
-                .await
-                .map_err(exec_err)?;
-            arms.push(ListingArm {
-                cursor,
-                buffer: VecDeque::new(),
-                chunk: LISTING_ARM_INITIAL_CHUNK,
-                exhausted: false,
-            });
+            for (source, (start, end)) in
+                listing_arm_ranges(&tenant, segment, priority, split, moved_start_list, now_ms)
+            {
+                let cursor = shard
+                    .open_range_cursor(start, end, &crate::scan_options())
+                    .await
+                    .map_err(exec_err)?;
+                arms.push(ListingArm {
+                    source,
+                    cursor,
+                    buffer: VecDeque::new(),
+                    chunk: LISTING_ARM_INITIAL_CHUNK,
+                    exhausted: false,
+                });
+            }
         }
 
         let mut sent = 0usize;
@@ -2240,7 +2328,7 @@ fn status_enqueue_time_index_stream(
                 break;
             }
             // The arm whose head sorts first; heads are the smallest row of
-            // each arm, and arms never overlap in key space.
+            // each arm, and no job is in two arms.
             let next = arms
                 .iter()
                 .enumerate()
@@ -2813,31 +2901,35 @@ fn job_pairs_stream(
         // A listing-index strategy hydrating job-record columns: walk one
         // range per listed segment (per segment and priority when pinned),
         // applying the pins and the clock split from the keys and values. No
-        // ordering is declared, so there is no priority discovery or merge.
+        // ordering is declared, so there is no merge, and priorities are
+        // found only for a `ScheduledFirst` segment read from one side of the
+        // clock (see `listing_arm_ranges`), whose ranges are per priority.
         if let JobsScanStrategy::ListingIndex { tenant, segments, priority, split, .. } = &strategy {
-            let ranges: Vec<(Vec<u8>, Vec<u8>)> = match priority {
+            let pinned = match priority {
                 Some(p) => match pinned_priority(*p) {
-                    Some(p) => segments
-                        .iter()
-                        .map(|s| {
-                            let start = crate::keys::idx_status_enqueue_time_priority_prefix(tenant, *s, p);
-                            let end = crate::keys::end_bound(&start);
-                            (start, end)
-                        })
-                        .collect(),
-                    None => Vec::new(),
+                    Some(p) => Some(p),
+                    None => return,
                 },
-                None => segments
-                    .iter()
-                    .map(|s| {
-                        let start = crate::keys::idx_status_enqueue_time_segment_prefix(tenant, *s);
-                        let end = crate::keys::end_bound(&start);
-                        (start, end)
-                    })
-                    .collect(),
+                None => None,
             };
+            let moved_start_list = shard.moved_start_list_complete() && *split != ClockSplit::None;
+            let mut ranges: Vec<(ListingSource, KeyRange)> = Vec::new();
+            for segment in segments {
+                if moved_start_list && *segment == ListingSegment::ScheduledFirst {
+                    for (_, p) in resolve_listing_arms(&shard, tenant, &[*segment], *priority).await? {
+                        ranges.extend(listing_arm_ranges(tenant, *segment, p, *split, true, now_ms));
+                    }
+                    continue;
+                }
+                let start = match pinned {
+                    Some(p) => crate::keys::idx_status_enqueue_time_priority_prefix(tenant, *segment, p),
+                    None => crate::keys::idx_status_enqueue_time_segment_prefix(tenant, *segment),
+                };
+                let end = crate::keys::end_bound(&start);
+                ranges.push((ListingSource::Segments, (start, end)));
+            }
             let mut sent = 0usize;
-            'ranges: for (start, end) in ranges {
+            'ranges: for (source, (start, end)) in ranges {
                 let mut cursor = shard
                     .open_range_cursor(start, end, &crate::scan_options())
                     .await
@@ -2859,16 +2951,11 @@ fn job_pairs_stream(
                             break;
                         }
                         for kv in &chunk {
-                            let Some(key) = crate::keys::parse_status_enqueue_time_index_key(&kv.key)
-                                .filter(|p| !p.job_id.is_empty())
-                            else {
+                            let Some(row) = source.decode(&kv.key, &kv.value) else {
                                 continue;
                             };
-                            let Some(value) = crate::keys::StatusEnqueueTimeIndexValue::decode(&kv.value) else {
-                                continue;
-                            };
-                            if split.keeps(key.segment, value.next_attempt_starts_after_ms, now_ms) {
-                                pending.push((key.tenant, key.job_id));
+                            if split.keeps(row.segment, row.next_attempt_starts_after_ms, now_ms) {
+                                pending.push((tenant.clone(), row.job_id));
                             }
                         }
                     }

@@ -27,6 +27,7 @@ pub mod prefix {
     pub const REFRESH_TASK: u8 = 0x0C;
     pub const IDX_ENQUEUE_TIME: u8 = 0x0D;
     pub const IDX_STATUS_ENQUEUE_TIME: u8 = 0x0E;
+    pub const IDX_MOVED_START: u8 = 0x0F;
     pub const COUNTER_TOTAL_JOBS: u8 = 0xF0;
     pub const COUNTER_COMPLETED_JOBS: u8 = 0xF1;
     pub const CLEANUP_PROGRESS: u8 = 0xF2;
@@ -294,6 +295,27 @@ pub fn idx_status_enqueue_time_priority_prefix(
     )
 }
 
+/// The first key of one `(segment, priority)` arm whose enqueue time is at
+/// or before `enqueue_time_ms`. Keys of the arm sort below it exactly when
+/// their enqueue time is later, so it splits the arm into the jobs enqueued
+/// after `enqueue_time_ms` and the rest.
+pub fn idx_status_enqueue_time_priority_time_bound(
+    tenant: &str,
+    segment: ListingSegment,
+    priority: u8,
+    enqueue_time_ms: i64,
+) -> Vec<u8> {
+    encode_with_prefix(
+        prefix::IDX_STATUS_ENQUEUE_TIME,
+        &(
+            tenant,
+            segment.as_u8(),
+            priority,
+            invert_enqueue_time(enqueue_time_ms),
+        ),
+    )
+}
+
 /// The job's key in every segment, in [`ListingSegment::ALL`] order. Enqueue
 /// time and priority are fixed per job, so these are the only keys the job
 /// can ever occupy.
@@ -374,6 +396,121 @@ impl StatusEnqueueTimeIndexValue {
         Some(Self {
             next_attempt_starts_after_ms,
         })
+    }
+}
+
+/// Index, the "moved-start list": first-attempt Scheduled jobs whose next
+/// attempt is not at their enqueue time, keyed like their `ScheduledFirst`
+/// entry in the status-segmented index (priority, then enqueue time
+/// descending, then id) without the segment. The value is a
+/// [`StatusEnqueueTimeIndexValue`] carrying the next-attempt time.
+///
+/// A first attempt normally starts at its enqueue time, so the enqueue time
+/// that orders the `ScheduledFirst` segment also says whether the job is
+/// due. A listing split at a moment reads that segment from one side of the
+/// moment and adds the listed jobs from the other side, instead of walking
+/// the whole segment. Membership follows [`moved_start_listed`].
+pub fn idx_moved_start_key(
+    tenant: &str,
+    priority: u8,
+    enqueue_time_ms: i64,
+    job_id: &str,
+) -> Vec<u8> {
+    encode_with_prefix(
+        prefix::IDX_MOVED_START,
+        &(
+            tenant,
+            priority,
+            invert_enqueue_time(enqueue_time_ms),
+            job_id,
+        ),
+    )
+}
+
+/// Prefix covering a tenant's moved-start list.
+pub fn idx_moved_start_tenant_prefix(tenant: &str) -> Vec<u8> {
+    encode_with_prefix(prefix::IDX_MOVED_START, &(tenant,))
+}
+
+/// Prefix covering one priority of a tenant's moved-start list, newest
+/// enqueue first.
+pub fn idx_moved_start_priority_prefix(tenant: &str, priority: u8) -> Vec<u8> {
+    encode_with_prefix(prefix::IDX_MOVED_START, &(tenant, priority))
+}
+
+/// The first moved-start key at `priority` whose enqueue time is at or
+/// before `enqueue_time_ms`; see
+/// [`idx_status_enqueue_time_priority_time_bound`].
+pub fn idx_moved_start_priority_time_bound(
+    tenant: &str,
+    priority: u8,
+    enqueue_time_ms: i64,
+) -> Vec<u8> {
+    encode_with_prefix(
+        prefix::IDX_MOVED_START,
+        &(tenant, priority, invert_enqueue_time(enqueue_time_ms)),
+    )
+}
+
+/// Parsed moved-start list key components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedMovedStartKey {
+    pub tenant: String,
+    pub priority: u8,
+    pub inverted_enqueue_time: u64,
+    pub job_id: String,
+}
+
+impl ParsedMovedStartKey {
+    /// Get the original enqueue time from the inverted value.
+    pub fn enqueue_time_ms(&self) -> i64 {
+        uninvert_enqueue_time(self.inverted_enqueue_time)
+    }
+}
+
+/// Parse a moved-start list key back to its components.
+pub fn parse_moved_start_key(key: &[u8]) -> Option<ParsedMovedStartKey> {
+    if key.first() != Some(&prefix::IDX_MOVED_START) {
+        return None;
+    }
+    let (tenant, priority, inverted_enqueue_time, job_id): (String, u8, u64, String) =
+        decode(&key[1..]).ok()?;
+    Some(ParsedMovedStartKey {
+        tenant,
+        priority,
+        inverted_enqueue_time,
+        job_id,
+    })
+}
+
+/// Whether a job enqueued at `enqueue_time_ms` with `status` can belong on
+/// the moved-start list at any moment: a first-attempt Scheduled status
+/// whose next attempt is not at the enqueue time. A status this rejects
+/// never has an entry, so a write replacing one deletes nothing.
+pub fn moved_start_candidate(status: &JobStatus, enqueue_time_ms: i64) -> bool {
+    status.kind == JobStatusKind::Scheduled
+        && ListingSegment::from_status(status) == ListingSegment::ScheduledFirst
+        && status.next_attempt_starts_after_ms != Some(enqueue_time_ms)
+}
+
+/// Whether a job enqueued at `enqueue_time_ms` gets a moved-start entry
+/// when `status` is written at `now_ms`: a candidate whose enqueue time and
+/// next attempt can still fall on opposite sides of some moment at or after
+/// `now_ms`. A Scheduled status with no next-attempt time reads as due, so
+/// it qualifies while its enqueue time is later than `now_ms`.
+///
+/// A candidate whose two times are both at or before `now_ms` never
+/// qualifies: from then on both say the job is due, so the enqueue time
+/// already places it on the due side. An enqueue with a start time at or
+/// below zero (enqueue time as given, next attempt at the write time) is
+/// such a job, so immediate enqueues never grow the list.
+pub fn moved_start_listed(status: &JobStatus, enqueue_time_ms: i64, now_ms: i64) -> bool {
+    if !moved_start_candidate(status, enqueue_time_ms) {
+        return false;
+    }
+    match status.next_attempt_starts_after_ms {
+        None => enqueue_time_ms > now_ms,
+        Some(next) => next.max(enqueue_time_ms) > now_ms,
     }
 }
 

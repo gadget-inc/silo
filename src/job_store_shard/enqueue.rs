@@ -21,8 +21,9 @@ use crate::job_store_shard::helpers::{
 };
 use crate::keys::{
     MetadataIndexValue, StatusEnqueueTimeIndexValue, idx_enqueue_time_key, idx_metadata_key,
-    idx_status_enqueue_time_key, idx_status_time_key, job_info_key, job_status_key,
-    status_index_timestamp, tenant_status_counter_key,
+    idx_moved_start_key, idx_status_enqueue_time_key, idx_status_time_key, job_info_key,
+    job_status_key, moved_start_candidate, moved_start_listed, status_index_timestamp,
+    tenant_status_counter_key,
 };
 use crate::metrics::FloatingWaiterProbeResult;
 use crate::request_floor::RequestRowWrite;
@@ -1246,6 +1247,17 @@ impl JobStoreShard {
                 enqueue_time_ms,
                 job_id,
             ))?;
+            // Whether the old status got a moved-start entry depended on the
+            // clock when it was written, so every status that could have had
+            // one deletes its key.
+            if moved_start_candidate(old, enqueue_time_ms) {
+                writer.delete(idx_moved_start_key(
+                    tenant,
+                    priority,
+                    enqueue_time_ms,
+                    job_id,
+                ))?;
+            }
         }
 
         let derived_metric_info: Option<(String, Vec<(String, String)>)> =
@@ -1339,6 +1351,13 @@ impl JobStoreShard {
             match expire_ts {
                 Some(ets) => writer.put_with_expire(&entry_key, &entry_value, ets)?,
                 None => writer.put(&entry_key, &entry_value)?,
+            }
+            if moved_start_listed(&new_status, enqueue_time_ms, now_epoch_ms()) {
+                let moved_key = idx_moved_start_key(tenant, priority, enqueue_time_ms, job_id);
+                match expire_ts {
+                    Some(ets) => writer.put_with_expire(&moved_key, &entry_value, ets)?,
+                    None => writer.put(&moved_key, &entry_value)?,
+                }
             }
         }
 
