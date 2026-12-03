@@ -7,7 +7,8 @@
 mod test_helpers;
 
 use silo::job::{
-    GubernatorAlgorithm, GubernatorRateLimit, JobStatusKind, Limit, RateLimitRetryPolicy,
+    ConcurrencyLimit, GubernatorAlgorithm, GubernatorRateLimit, JobStatusKind, Limit,
+    RateLimitRetryPolicy,
 };
 use silo::job_attempt::AttemptOutcome;
 use silo::job_store_shard::JobStoreShard;
@@ -507,4 +508,59 @@ async fn random_transitions_keep_the_list_in_step_with_the_statuses() {
 
 fn pick<'a>(rng: &mut impl rand::Rng, ids: &'a [String]) -> Option<&'a String> {
     (!ids.is_empty()).then(|| &ids[rng.random_range(0..ids.len())])
+}
+
+/// Two first attempts due now share a concurrency queue of one. Waiting for
+/// the queue and being granted its slot leave the second job's next attempt
+/// at its enqueue time, so neither job is ever listed.
+#[silo::test]
+async fn waiting_on_a_concurrency_queue_never_lists_a_first_attempt() {
+    let (_tmp, shard) = open_temp_shard().await;
+    let now = now_ms();
+    for id in ["holder", "waiter"] {
+        shard
+            .enqueue(
+                "-",
+                Some(id.to_string()),
+                PRIORITY,
+                now,
+                None,
+                msgpack_payload(&serde_json::json!({"id": id})),
+                vec![Limit::Concurrency(ConcurrencyLimit {
+                    key: "q".to_string(),
+                    max_concurrency: 1,
+                })],
+                None,
+                "default",
+            )
+            .await
+            .expect("enqueue");
+    }
+    let queued = || async { count_concurrency_requests(shard.db()).await };
+    poll_until(queued, |requests| *requests == 1, 10_000).await;
+    let success = AttemptOutcome::Success { result: vec![] };
+
+    // The holder's release grants the slot to the waiter, whose request row
+    // goes away.
+    run_attempts(&shard, 1, success.clone()).await;
+    poll_until(queued, |requests| *requests == 0, 10_000).await;
+    let granted = shard
+        .get_job_status("-", "waiter")
+        .await
+        .expect("get_job_status")
+        .expect("status exists");
+    assert_eq!(granted.kind, JobStatusKind::Scheduled);
+    assert_eq!(granted.next_attempt_starts_after_ms, Some(now));
+    assert!(
+        assert_moved_start_list_consistent(&shard, "-")
+            .await
+            .is_empty()
+    );
+
+    run_attempts(&shard, 1, success).await;
+    assert!(
+        assert_moved_start_list_consistent(&shard, "-")
+            .await
+            .is_empty()
+    );
 }
