@@ -1,5 +1,5 @@
 use std::any::Any;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -2167,6 +2167,120 @@ fn listing_arm_ranges(
     }
 }
 
+/// Rows a Waiting listing reads and drops before it asks for the due set
+/// (see [`due_listing_rows`]). An arm's enqueue-time order says nothing about
+/// a row whose next attempt is not at its enqueue time, so a tenant holding
+/// many not-yet-due rows inside a Waiting range would otherwise have every
+/// one of them read to find the few that are due.
+const LISTING_DISCARD_BUDGET: usize = 8192;
+
+/// The most due jobs [`due_listing_rows`] reads; a tenant with more keeps
+/// walking its arms.
+const DUE_SET_CAP: usize = 4096;
+
+/// Every row a Waiting listing of `segments` (at `priority`, when pinned)
+/// keeps at `now_ms`, in listing order (`enqueue_time_ms DESC, id ASC`), or
+/// `None` when the tenant has more than [`DUE_SET_CAP`] due jobs.
+///
+/// The status/time index orders Scheduled jobs by next-attempt time, so its
+/// range up to `now_ms` holds exactly the due jobs, however many not-yet-due
+/// jobs share their enqueue-time range. Its keys carry neither enqueue time
+/// nor priority, so each job's status record is read for them (and the job
+/// record where a status was stored without them), and the rows are narrowed
+/// and sorted here. A job that left the due set between the index read and
+/// its status read is dropped.
+async fn due_listing_rows(
+    shard: &JobStoreShard,
+    tenant: &str,
+    segments: &[ListingSegment],
+    priority: Option<u8>,
+    now_ms: i64,
+) -> DfResult<Option<Vec<ListingRow>>> {
+    let (start, end) = status_index_range(tenant, QueryStatusFilter::Waiting, now_ms);
+    let mut cursor = shard
+        .open_range_cursor(start, end, &crate::scan_options())
+        .await
+        .map_err(exec_err)?;
+    let mut ids: Vec<String> = Vec::new();
+    while ids.len() <= DUE_SET_CAP {
+        let chunk = cursor
+            .next_kv_chunk(DUE_SET_CAP + 1 - ids.len())
+            .await
+            .map_err(exec_err)?;
+        if chunk.is_empty() {
+            break;
+        }
+        ids.extend(
+            chunk
+                .iter()
+                .filter_map(|kv| crate::keys::parse_status_time_index_key(&kv.key))
+                .map(|key| key.job_id)
+                .filter(|job_id| !job_id.is_empty()),
+        );
+    }
+    if ids.len() > DUE_SET_CAP {
+        return Ok(None);
+    }
+
+    let record_point_lookups = |n: usize| {
+        if let Some(metrics) = &shard.metrics {
+            metrics.record_query_point_lookups(shard.name(), n as u64);
+        }
+    };
+    record_point_lookups(ids.len());
+    let statuses = shard
+        .get_jobs_status_batch(tenant, &ids)
+        .await
+        .map_err(exec_err)?;
+    let without_job_fields: Vec<String> = statuses
+        .iter()
+        .filter(|(_, status)| status.job_fields().is_none())
+        .map(|(job_id, _)| job_id.clone())
+        .collect();
+    let jobs = if without_job_fields.is_empty() {
+        HashMap::new()
+    } else {
+        record_point_lookups(without_job_fields.len());
+        shard
+            .get_jobs_batch(tenant, &without_job_fields)
+            .await
+            .map_err(exec_err)?
+    };
+
+    let mut rows: Vec<ListingRow> = Vec::with_capacity(statuses.len());
+    for (job_id, status) in statuses {
+        let segment = ListingSegment::from_status(&status);
+        if status.kind != JobStatusKind::Scheduled
+            || !segments.contains(&segment)
+            || !scheduled_is_waiting(status.next_attempt_starts_after_ms, now_ms)
+        {
+            continue;
+        }
+        let job_fields = status.job_fields().or_else(|| {
+            jobs.get(&job_id)
+                .map(|job| (job.enqueue_time_ms(), job.priority()))
+        });
+        let Some((enqueue_time_ms, job_priority)) = job_fields else {
+            continue;
+        };
+        if priority.is_some_and(|pinned| pinned != job_priority) {
+            continue;
+        }
+        rows.push(ListingRow {
+            inverted_enqueue_time: crate::keys::invert_enqueue_time(enqueue_time_ms),
+            job_id,
+            segment,
+            priority: job_priority,
+            enqueue_time_ms,
+            next_attempt_starts_after_ms: status.next_attempt_starts_after_ms,
+        });
+    }
+    rows.sort_unstable_by(|a, b| {
+        (a.inverted_enqueue_time, &a.job_id).cmp(&(b.inverted_enqueue_time, &b.job_id))
+    });
+    Ok(Some(rows))
+}
+
 /// Rows the first chunk of an arm pulls; later chunks double up to the
 /// batch size, so a small limit reads few keys per arm and a long listing
 /// amortizes its cursor calls.
@@ -2292,6 +2406,9 @@ fn status_enqueue_time_index_stream(
         let shard_id = shard.name().to_string();
         let now_ms = crate::job_store_shard::helpers::now_epoch_ms();
         let batch_size = batch_size.max(1);
+        // The pin as a key component; a pin outside the domain opens no arm,
+        // so its listing never reads a row.
+        let pinned = priority.and_then(pinned_priority);
 
         let arm_keys = resolve_listing_arms(&shard, &tenant, &segments, priority).await?;
         if let Some(metrics) = &shard.metrics {
@@ -2323,6 +2440,11 @@ fn status_enqueue_time_index_stream(
             arm.refill(batch_size, remaining(sent, 0)).await?;
         }
         let mut out: Vec<ListingRow> = Vec::with_capacity(batch_size);
+        // Rows the split dropped, and the listing position of the last row
+        // sent, which every row still to come sorts after.
+        let mut discarded = 0usize;
+        let mut last_sent: Option<(u64, String)> = None;
+        let mut due_set_asked = false;
         loop {
             if limit.is_some_and(|l| sent + out.len() >= l) {
                 break;
@@ -2343,15 +2465,60 @@ fn status_enqueue_time_index_stream(
             };
             if split.keeps(row.segment, row.next_attempt_starts_after_ms, now_ms) {
                 out.push(row);
+            } else {
+                discarded += 1;
+            }
+            // A Waiting listing that keeps dropping rows is walking jobs that
+            // are not due. The due set, when small enough to read, holds
+            // every row the arms have yet to yield: the rest of the listing
+            // is its rows past the last row kept.
+            if split == ClockSplit::Waiting && !due_set_asked && discarded >= LISTING_DISCARD_BUDGET {
+                due_set_asked = true;
+                if let Some(due) = due_listing_rows(&shard, &tenant, &segments, pinned, now_ms).await? {
+                    let last_kept = out
+                        .last()
+                        .map(|row| (row.inverted_enqueue_time, row.job_id.clone()))
+                        .or(last_sent.take());
+                    let rest = due.into_iter().filter(|row| {
+                        last_kept.as_ref().is_none_or(|(inverted, job_id)| {
+                            (row.inverted_enqueue_time, row.job_id.as_str()) > (*inverted, job_id.as_str())
+                        })
+                    });
+                    for row in rest {
+                        if limit.is_some_and(|l| sent + out.len() >= l) {
+                            break;
+                        }
+                        out.push(row);
+                        if out.len() >= batch_size {
+                            let batch = build_listing_index_batch(&projection, &shard_id, &tenant, &out, now_ms)?;
+                            sent += batch.num_rows();
+                            out.clear();
+                            yield batch;
+                        }
+                    }
+                    break;
+                }
             }
             // Refill the emptied arm only while the limit is unmet, so the
-            // last key a listing reads is the one that meets its limit.
+            // last key a listing reads is the one that meets its limit. A
+            // Waiting listing that may still turn to the due set reads no
+            // further ahead than the rows left in its discard budget.
             if arms[i].buffer.is_empty() && limit.is_none_or(|l| sent + out.len() < l) {
-                arms[i].refill(batch_size, remaining(sent, out.len())).await?;
+                let mut want = remaining(sent, out.len());
+                if split == ClockSplit::Waiting && !due_set_asked {
+                    let budget_left = LISTING_DISCARD_BUDGET.saturating_sub(discarded).max(1);
+                    want = Some(want.map_or(budget_left, |w| w.min(budget_left)));
+                }
+                arms[i].refill(batch_size, want).await?;
             }
             if out.len() >= batch_size {
                 let batch = build_listing_index_batch(&projection, &shard_id, &tenant, &out, now_ms)?;
                 sent += batch.num_rows();
+                if split == ClockSplit::Waiting && !due_set_asked {
+                    last_sent = out
+                        .last()
+                        .map(|row| (row.inverted_enqueue_time, row.job_id.clone()));
+                }
                 out.clear();
                 yield batch;
             }
@@ -2929,6 +3096,15 @@ fn job_pairs_stream(
                 ranges.push((ListingSource::Segments, (start, end)));
             }
             let mut sent = 0usize;
+            // A Waiting listing that keeps dropping rows turns to the due set
+            // (see `due_listing_rows`), which holds every row its ranges have
+            // yet to yield. The ranges are not merged, so the rows already
+            // sent are told apart by id, remembered while there are few
+            // enough for the due set to be readable at all.
+            let mut discarded = 0usize;
+            let mut sent_ids: Option<HashSet<String>> =
+                (*split == ClockSplit::Waiting).then(HashSet::new);
+            let mut due: Option<Vec<ListingRow>> = None;
             'ranges: for (source, (start, end)) in ranges {
                 let mut cursor = shard
                     .open_range_cursor(start, end, &crate::scan_options())
@@ -2956,7 +3132,16 @@ fn job_pairs_stream(
                             };
                             if split.keeps(row.segment, row.next_attempt_starts_after_ms, now_ms) {
                                 pending.push((tenant.clone(), row.job_id));
+                            } else {
+                                discarded += 1;
                             }
+                        }
+                        if sent_ids.is_some() && discarded >= LISTING_DISCARD_BUDGET {
+                            due = due_listing_rows(&shard, tenant, segments, pinned, now_ms).await?;
+                            if due.is_some() {
+                                break 'ranges;
+                            }
+                            sent_ids = None;
                         }
                     }
                     if pending.is_empty() {
@@ -2975,11 +3160,43 @@ fn job_pairs_stream(
                         let batch =
                             build_job_pairs_batch(&projection, &shard_id, &existing, &jobs_map, &status_map, now_ms)?;
                         sent += batch.num_rows();
+                        if let Some(ids) = sent_ids.as_mut() {
+                            ids.extend(existing.iter().map(|(_, job_id)| job_id.clone()));
+                        }
+                        if sent_ids.as_ref().is_some_and(|ids| ids.len() > DUE_SET_CAP) {
+                            sent_ids = None;
+                        }
                         yield batch;
                     }
                     pending.clear();
                     if done {
                         break;
+                    }
+                }
+            }
+            if let Some(due) = due {
+                let sent_ids = sent_ids.unwrap_or_default();
+                let rest: Vec<(String, String)> = due
+                    .into_iter()
+                    .filter(|row| !sent_ids.contains(&row.job_id))
+                    .map(|row| (tenant.clone(), row.job_id))
+                    .collect();
+                for chunk in rest.chunks(fetch_batch) {
+                    if limit.is_some_and(|l| sent >= l) {
+                        break;
+                    }
+                    let chunk = &chunk[..limit.map_or(chunk.len(), |l| chunk.len().min(l - sent))];
+                    let (jobs_map, status_map) = fetch_batch_data(&shard, chunk, &needs).await?;
+                    let existing: Vec<&(String, String)> = if needs.need_job_info || needs.needs_existence_check {
+                        chunk.iter().filter(|pair| jobs_map.contains_key(*pair)).collect()
+                    } else {
+                        chunk.iter().collect()
+                    };
+                    if !existing.is_empty() {
+                        let batch =
+                            build_job_pairs_batch(&projection, &shard_id, &existing, &jobs_map, &status_map, now_ms)?;
+                        sent += batch.num_rows();
+                        yield batch;
                     }
                 }
             }
