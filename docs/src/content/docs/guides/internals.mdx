@@ -264,7 +264,9 @@ Three decisions ask how many requests a queue holds: whether an arriving job lea
 
 The counter is a SlateDB merge key. Every request written or deleted adds an operand to it, and a read folds every operand SlateDB has not yet collapsed into a single value. SlateDB collapses operands when it flushes the memtable and when it compacts SSTs, and neither step collapses an operand newer than the oldest open transaction or snapshot. A read therefore folds the queue's request traffic since the last memtable flush or since the oldest open transaction began, whichever is longer ago.
 
-The requester recount that counter reconciliation (`counter_reconciliation_seconds`) runs for each queue holds a snapshot transaction open while it scans that queue's request rows. For as long as one recount's scan takes, the counter of every queue on the shard gathers operands at the rate of that queue's request traffic: the operands pass through memtable flushes into SSTs one by one and stay there until a compaction rewrites them. A queue that writes and grants a few hundred requests a second through a scan of several minutes ends up with a counter of hundreds of thousands of operands, and one read of it costs tens of milliseconds of CPU.
+A transaction left open therefore lengthens every counter on the shard. For as long as it is open, each queue's counter gathers operands at the rate of that queue's request traffic: the operands pass through memtable flushes into SSTs one by one and stay there until a compaction rewrites them. A queue that writes and grants a few hundred requests a second under a transaction open for several minutes ends up with a counter of hundreds of thousands of operands, and one read of it costs tens of milliseconds of CPU.
+
+Silo holds each of its transactions for one request or one bounded batch. The requester recount that counter reconciliation (`counter_reconciliation_seconds`) runs for each queue needs the counter and the queue's request rows as of one instant, and counting the rows takes as long as the request range is long. It reads the counter and opens the scan of the rows in one snapshot transaction, then drops the transaction before it counts: the scan keeps reading the rows as they were at that instant, and the count runs with no transaction open.
 
 The count is therefore read at a bounded rate, and off its callers' path:
 
@@ -274,7 +276,7 @@ The count is therefore read at a bounded rate, and off its callers' path:
 
 Reading one queue's counter takes at most about a twentieth of one core, whatever the rate of arrivals and however long the counter's chain of operands. A served count leaves out requests written or granted since its read, which was at most 40 times the read's duration earlier; the three decisions tolerate that as they tolerate a requester in an uncommitted batch.
 
-This bounds what a long counter costs to read; it does not shorten the counter. A recount holds its snapshot for the whole of its scan, and the reads made in that time, though few, each fold the full chain. The [requester count metrics](/guides/observability#concurrency-metrics) show when that is happening.
+This bounds what a long counter costs to read; it does not shorten the counter. While a transaction is open, the reads made of a busy queue's counter, though few, each fold the full chain. The [requester count metrics](/guides/observability#concurrency-metrics) show when that is happening.
 
 ### Enqueue flow
 

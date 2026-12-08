@@ -1771,12 +1771,10 @@ async fn zero_reuse_factor_reads_the_requester_counter_for_every_arrival() {
 }
 
 /// A memtable flush collapses a counter's operands into one, except those
-/// written since the oldest open transaction began. A recount holds a
-/// snapshot transaction open while it scans the queue's request rows, so
-/// operands written during it pass through the flush into an SST one by one,
-/// and a read folds all of them.
+/// written since the oldest open transaction began: those pass through the
+/// flush into an SST one by one, and a read folds all of them.
 #[silo::test]
-async fn arrivals_share_one_read_of_a_requester_counter_pinned_by_an_open_recount() {
+async fn arrivals_share_one_read_of_a_requester_counter_pinned_by_an_open_transaction() {
     let queue = "pinned-read-q";
     let (_tmp, shard, _metrics) = open_shard_with_requester_count_reuse_factor(u32::MAX).await;
 
@@ -1788,27 +1786,17 @@ async fn arrivals_share_one_read_of_a_requester_counter_pinned_by_an_open_recoun
         "with no transaction open the flush collapses the operands, a read folded {collapsed}"
     );
 
-    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
-    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
-    let recount = tokio::spawn({
-        let shard = Arc::clone(&shard);
-        async move {
-            shard
-                .recount_requester_counter_for_test("-", "pinned-read-q", async {
-                    let _ = opened_tx.send(());
-                    let _ = finish_rx.await;
-                })
-                .await
-        }
-    });
-    opened_rx.await.expect("recount took its snapshot");
-
+    let txn = shard
+        .db()
+        .begin(slatedb::IsolationLevel::Snapshot)
+        .await
+        .expect("begin transaction");
     write_zero_sum_operands(&shard, queue, 600).await;
     flush_memtable(&shard).await;
     let pinned = operands_folded_by_one_read(&shard, queue).await;
     assert!(
         pinned >= 600,
-        "operands written under the recount's snapshot survive the flush, a read folded {pinned}"
+        "operands written under an open transaction survive the flush, a read folded {pinned}"
     );
 
     let folded = operands_folded_by_arrivals(&shard, queue, 5).await;
@@ -1817,12 +1805,93 @@ async fn arrivals_share_one_read_of_a_requester_counter_pinned_by_an_open_recoun
         "five arrivals fold the pinned operands once between them"
     );
 
-    finish_tx.send(()).expect("recount still waiting");
-    assert_eq!(recount.await.expect("join recount").expect("recount"), 0);
-    let after_recount = operands_folded_by_one_read(&shard, queue).await;
+    drop(txn);
+    let after_transaction = operands_folded_by_one_read(&shard, queue).await;
     assert!(
-        after_recount >= pinned,
-        "the operands stay in the SST once the recount is done, a read folded {after_recount}"
+        after_transaction >= pinned,
+        "the operands stay in the SST once the transaction is gone, a read folded {after_transaction}"
+    );
+}
+
+/// A recount paused between opening its scan of the request rows and
+/// counting them, as a recount of a long request range is for most of its
+/// run. Returns the recount and the sender that lets it go on.
+async fn recount_paused_before_counting(
+    shard: &Arc<silo::job_store_shard::JobStoreShard>,
+    queue: &'static str,
+) -> (
+    tokio::task::JoinHandle<i64>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let recount = tokio::spawn({
+        let shard = Arc::clone(shard);
+        async move {
+            shard
+                .recount_requester_counter_for_test("-", queue, async {
+                    let _ = opened_tx.send(());
+                    let _ = resume_rx.await;
+                })
+                .await
+                .expect("recount")
+        }
+    });
+    opened_rx.await.expect("recount opened its scan");
+    (recount, resume_tx)
+}
+
+#[silo::test]
+async fn a_recount_counting_rows_leaves_merge_operands_to_be_collapsed() {
+    let queue = "recount-unpinned-q";
+    let (_tmp, shard) = open_temp_shard().await;
+    shard.stop_grant_scanner();
+    let (recount, resume) = recount_paused_before_counting(&shard, queue).await;
+
+    write_zero_sum_operands(&shard, queue, 600).await;
+    flush_memtable(&shard).await;
+    let folded = operands_folded_by_one_read(&shard, queue).await;
+    assert!(
+        folded < 10,
+        "a flush during the recount's count collapses the operands, a read folded {folded}"
+    );
+
+    resume.send(()).expect("recount still paused");
+    assert_eq!(recount.await.expect("join recount"), 0);
+}
+
+/// The recount's scan reads the rows as they were when it was opened, after
+/// the transaction that opened it is gone: rows deleted since, and a flush
+/// of the memtable that held them, do not change what it counts.
+#[silo::test]
+async fn recount_counts_the_rows_of_its_snapshot_through_later_cancels_and_a_flush() {
+    let queue = "recount-as-of-q";
+    let (_tmp, shard) = open_temp_shard().await;
+    park_requests(&shard, "-", queue, 3).await;
+    drift_requester_counter(&shard, "-", queue, -2).await;
+    assert_eq!(requester_count(&shard, "-", queue).await, 1);
+    let (recount, resume) = recount_paused_before_counting(&shard, queue).await;
+
+    for waiter in 0..2 {
+        shard
+            .cancel_job("-", &format!("{queue}-waiter-{waiter}"))
+            .await
+            .expect("cancel waiter");
+    }
+    flush_memtable(&shard).await;
+    assert_eq!(count_concurrency_requests(shard.db()).await, 1);
+    assert_eq!(requester_count(&shard, "-", queue).await, -1);
+
+    resume.send(()).expect("recount still paused");
+    assert_eq!(
+        recount.await.expect("join recount"),
+        2,
+        "the delta is the snapshot's: 3 rows against a counter of 1"
+    );
+    assert_eq!(
+        requester_count(&shard, "-", queue).await,
+        1,
+        "the counter lands on the one row that is left"
     );
 }
 

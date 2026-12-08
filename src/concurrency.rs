@@ -1495,13 +1495,11 @@ impl ConcurrencyManager {
     /// an operand newer than the oldest open transaction or snapshot. A read
     /// therefore folds the queue's request traffic since the last memtable
     /// flush or since the oldest open transaction began, whichever is
-    /// longer ago. `JobStoreShard::recount_requester_counter` holds a
-    /// snapshot transaction open while it scans a queue's request rows. For
-    /// as long as such a scan runs, every queue on the shard with request
-    /// traffic keeps each operand it writes, a read of a busy queue's
-    /// counter can cost tens of milliseconds of CPU, and the operands that
-    /// reached SSTs in that time stay there until a compaction rewrites
-    /// them.
+    /// longer ago. For as long as a transaction stays open, every queue on
+    /// the shard with request traffic keeps each operand it writes; a read
+    /// of a busy queue's counter can then cost tens of milliseconds of CPU,
+    /// and the operands that reached SSTs in that time stay there until a
+    /// compaction rewrites them.
     ///
     /// The count is therefore read at a bounded rate and off the callers'
     /// path:
