@@ -262,9 +262,19 @@ The tricky part is keeping in-memory counts consistent with durable state. We us
 
 Three decisions ask how many requests a queue holds: whether an arriving job leaves a free slot to the waiters, whether an enqueue schedules a floating limit refresh, and whether the grant scanner defers a candidate whose next queue is saturated. Each reads the queue's durable requester counter.
 
-The counter is a SlateDB merge key. Every request written or deleted adds an operand to it, the operands stay separate entries in the memtable until the memtable is flushed, and a read folds all of them. A queue that writes and grants a few hundred requests a second collects tens of thousands of operands between flushes, and one read of its counter then costs milliseconds of CPU.
+The counter is a SlateDB merge key. Every request written or deleted adds an operand to it, and a read folds every operand SlateDB has not yet collapsed into a single value. SlateDB collapses operands when it flushes the memtable and when it compacts SSTs, and neither step collapses an operand newer than the oldest open transaction or snapshot. A read therefore folds the queue's request traffic since the last memtable flush or since the oldest open transaction began, whichever is longer ago.
 
-Reads of one queue's counter are therefore shared. A caller that asks while a read of that counter is running waits for its answer. The answer is then served from memory for 20 times as long as the read took: a read that took 20 µs is reused for 0.4 ms, so a short counter is read on effectively every call, and a read that took 10 ms is reused for 200 ms. Reading one queue's counter takes at most about a twentieth of one core, whatever the rate of arrivals. A served count leaves out requests written or granted since its read, which the three decisions tolerate as they tolerate a requester in an uncommitted batch.
+The requester recount that counter reconciliation (`counter_reconciliation_seconds`) runs for each queue holds a snapshot transaction open while it scans that queue's request rows. For as long as one recount's scan takes, the counter of every queue on the shard gathers operands at the rate of that queue's request traffic: the operands pass through memtable flushes into SSTs one by one and stay there until a compaction rewrites them. A queue that writes and grants a few hundred requests a second through a scan of several minutes ends up with a counter of hundreds of thousands of operands, and one read of it costs tens of milliseconds of CPU.
+
+The count is therefore read at a bounded rate, and off its callers' path:
+
+- Reads of one queue's counter run one at a time, each in its own task. A read completes and its value is kept when the caller that started it goes away.
+- A read's value answers calls from memory for 20 times as long as the read took: a read that took 20 µs is reused for 0.4 ms, so a short counter is read on effectively every call, and a read that took 10 ms is reused for 200 ms.
+- The first call after that starts the next read, and calls are answered with the previous value while it runs, for as long again. A caller waits for a read only when no value that recent exists: on the first call for a queue, and on the first call after the queue went quiet.
+
+Reading one queue's counter takes at most about a twentieth of one core, whatever the rate of arrivals and however long the counter's chain of operands. A served count leaves out requests written or granted since its read, which was at most 40 times the read's duration earlier; the three decisions tolerate that as they tolerate a requester in an uncommitted batch.
+
+This bounds what a long counter costs to read; it does not shorten the counter. A recount holds its snapshot for the whole of its scan, and the reads made in that time, though few, each fold the full chain. The [requester count metrics](/guides/observability#concurrency-metrics) show when that is happening.
 
 ### Enqueue flow
 

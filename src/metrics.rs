@@ -80,6 +80,11 @@ const OS_REQUEST_COUNT: &str = "slatedb.object_store.request_count";
 const OS_ERROR_COUNT: &str = "slatedb.object_store.error_count";
 const OS_REQUEST_DURATION_SECONDS: &str = "slatedb.object_store.request_duration_seconds";
 
+// SlateDB's `merge_operator` module is private, so these names are hardcoded.
+const MERGE_OPERATOR_OPERANDS: &str = "slatedb.merge_operator_operands";
+const MERGE_OPERATOR_PATH_LABEL: &str = "path";
+const MERGE_OPERATOR_READ_PATH: &str = "read";
+
 /// Code path that produced a concurrency ticket grant. Becomes the `path`
 /// label on `silo_concurrency_tickets_granted_total`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -324,6 +329,10 @@ pub struct Metrics {
     /// Waiter probes run by non-waiter enqueues on floating queues whose
     /// refresh was due, labelled by `result`.
     floating_waiter_probes: CounterVec,
+    /// How long each read of a queue's durable requester counter took.
+    concurrency_requester_count_read_duration: HistogramVec,
+    /// Requester count lookups answered from the last read's value.
+    concurrency_requester_count_served_from_memory: CounterVec,
 
     // SlateDB watcher metrics (driven by Db::subscribe)
     slatedb_durable_seq: GaugeVec,
@@ -370,6 +379,7 @@ pub struct SlatedbShardMetrics {
     flush_requests: CounterVec,
     expired_entries_purged_value: CounterVec,
     expired_entries_purged_merge: CounterVec,
+    merge_operator_read_operands: CounterVec,
 
     // Gauges (point-in-time)
     wal_buffer_estimated_bytes: GaugeVec,
@@ -1100,6 +1110,22 @@ impl Metrics {
             .inc();
     }
 
+    /// Record one read of a queue's durable requester counter and how long
+    /// it took.
+    pub fn record_requester_count_read(&self, shard: &str, duration_s: f64) {
+        self.concurrency_requester_count_read_duration
+            .with_label_values(&[shard])
+            .observe(duration_s);
+    }
+
+    /// Record one requester count lookup answered from the last read's
+    /// value, without a read of the counter.
+    pub fn record_requester_count_served_from_memory(&self, shard: &str) {
+        self.concurrency_requester_count_served_from_memory
+            .with_label_values(&[shard])
+            .inc();
+    }
+
     /// Update SlateDB storage metrics from a shard's StatRegistry.
     ///
     /// Call this periodically (e.g., every second) to sync SlateDB's internal
@@ -1206,6 +1232,10 @@ impl SlatedbShardMetrics {
                 "slatedb_expired_entries_purged_merge_total",
                 "Total expired merge entries dropped (without a tombstone) by the SlateDB RetentionIterator during compaction",
             )?,
+            merge_operator_read_operands: counter(
+                "slatedb_merge_operator_read_operands_total",
+                "Total merge operands SlateDB folded while serving reads",
+            )?,
             wal_buffer_estimated_bytes: gauge(
                 "slatedb_wal_buffer_estimated_bytes",
                 "Estimated bytes buffered in the SlateDB WAL buffer",
@@ -1311,6 +1341,11 @@ impl SlatedbShardMetrics {
                     slatedb::compactor::stats::ENTRY_TYPE_MERGE,
                 )],
                 &self.expired_entries_purged_merge,
+            ),
+            (
+                MERGE_OPERATOR_OPERANDS,
+                &[(MERGE_OPERATOR_PATH_LABEL, MERGE_OPERATOR_READ_PATH)],
+                &self.merge_operator_read_operands,
             ),
         ];
         let counter_mappings: &[(&str, &CounterVec)] = &[
@@ -2427,6 +2462,29 @@ pub fn init() -> anyhow::Result<Metrics> {
         )?,
     );
 
+    let concurrency_requester_count_read_duration = register(
+        &registry,
+        HistogramVec::new(
+            HistogramOpts::new(
+                "silo_concurrency_requester_count_read_duration_seconds",
+                "Wall time of each read of a concurrency queue's durable requester counter per shard",
+            )
+            .buckets(SCAN_DURATION_BUCKETS.to_vec()),
+            &["shard"],
+        )?,
+    );
+
+    let concurrency_requester_count_served_from_memory = register(
+        &registry,
+        CounterVec::new(
+            Opts::new(
+                "silo_concurrency_requester_count_served_from_memory_total",
+                "Requester count lookups answered from the last read's value without reading the durable counter",
+            ),
+            &["shard"],
+        )?,
+    );
+
     // SlateDB watcher metrics (driven by Db::subscribe)
     let slatedb_durable_seq = register(
         &registry,
@@ -2573,6 +2631,8 @@ pub fn init() -> anyhow::Result<Metrics> {
         concurrency_request_writes_abandoned,
         floating_limit_refresh_resets,
         floating_waiter_probes,
+        concurrency_requester_count_read_duration,
+        concurrency_requester_count_served_from_memory,
         slatedb_durable_seq,
         slatedb_manifest_revisions,
         slatedb_manifest_last_l0_seq,

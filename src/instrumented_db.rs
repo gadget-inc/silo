@@ -24,6 +24,7 @@ use slatedb::config::{FlushOptions, PutOptions, ScanOptions, WriteOptions};
 use slatedb::{Db, DbIterator, DbTransaction, IsolationLevel, KeyValue, WriteBatch, WriteHandle};
 use tracing::{Instrument, Span};
 
+#[derive(Clone)]
 pub struct InstrumentedDb {
     inner: Arc<Db>,
     span: Span,

@@ -1627,40 +1627,67 @@ fn read_path_merge_operands(shard: &silo::job_store_shard::JobStoreShard) -> u64
     }
 }
 
-/// Give `queue`'s requester counter a long run of unflushed merge operands
-/// that sum to zero, as a queue whose requests are written and granted at a
-/// steady rate has between memtable flushes. Then send `arrivals` jobs to the
-/// queue while it has free slots, so each one asks whether anyone is waiting.
-/// Returns the operands one direct read of the counter folds and the
-/// operands the arrivals' reads folded between them.
-async fn operands_folded_by_arrivals(
+async fn open_shard_with_requester_count_reuse_factor(
     requester_count_reuse_factor: u32,
-    queue: &str,
-    arrivals: usize,
-) -> (u64, u64) {
-    let (_tmp, shard, _metrics) =
+) -> (
+    tempfile::TempDir,
+    Arc<silo::job_store_shard::JobStoreShard>,
+    silo::metrics::Metrics,
+) {
+    let (tmp, shard, metrics) =
         open_temp_shard_with_grant_scanner_config(silo::concurrency::GrantScannerConfig {
             requester_count_reuse_factor,
             ..Default::default()
         })
         .await;
     shard.stop_grant_scanner();
+    (tmp, shard, metrics)
+}
 
-    futures::future::join_all((0..600).map(|i| {
+/// Merge `operands` alternating `+1` and `-1` operands into `queue`'s
+/// requester counter, as a queue whose requests are written and granted at a
+/// steady rate does. `operands` is even, so they sum to zero.
+async fn write_zero_sum_operands(
+    shard: &silo::job_store_shard::JobStoreShard,
+    queue: &str,
+    operands: usize,
+) {
+    futures::future::join_all((0..operands).map(|i| {
         let delta = if i % 2 == 0 { 1 } else { -1 };
-        drift_requester_counter(&shard, "-", queue, delta)
+        drift_requester_counter(shard, "-", queue, delta)
     }))
     .await;
+}
 
-    let before_direct_read = read_path_merge_operands(&shard);
-    assert_eq!(requester_count(&shard, "-", queue).await, 0);
-    let one_read = read_path_merge_operands(&shard) - before_direct_read;
-    assert!(
-        one_read >= 600,
-        "one read folds every unflushed operand, folded {one_read}"
-    );
+async fn flush_memtable(shard: &silo::job_store_shard::JobStoreShard) {
+    shard
+        .db()
+        .flush_with_options(slatedb::config::FlushOptions {
+            flush_type: slatedb::config::FlushType::MemTable,
+        })
+        .await
+        .expect("flush memtable");
+}
 
-    let before_arrivals = read_path_merge_operands(&shard);
+/// The operands one direct read of `queue`'s requester counter folds.
+async fn operands_folded_by_one_read(
+    shard: &silo::job_store_shard::JobStoreShard,
+    queue: &str,
+) -> u64 {
+    let before = read_path_merge_operands(shard);
+    requester_count(shard, "-", queue).await;
+    read_path_merge_operands(shard) - before
+}
+
+/// Send `arrivals` jobs to `queue` while it has free slots, so each one asks
+/// whether anyone is waiting. Returns the operands their reads of the
+/// requester counter folded between them.
+async fn operands_folded_by_arrivals(
+    shard: &silo::job_store_shard::JobStoreShard,
+    queue: &str,
+    arrivals: usize,
+) -> u64 {
+    let before = read_path_merge_operands(shard);
     for i in 0..arrivals {
         shard
             .enqueue(
@@ -1680,26 +1707,260 @@ async fn operands_folded_by_arrivals(
             .await
             .expect("enqueue arrival");
     }
-    (one_read, read_path_merge_operands(&shard) - before_arrivals)
+    read_path_merge_operands(shard) - before
+}
+
+fn requester_count_reads(metrics: &silo::metrics::Metrics) -> f64 {
+    metric_value_or_zero(
+        &gather_metrics_text(metrics),
+        &["silo_concurrency_requester_count_read_duration_seconds_count"],
+    )
+}
+
+fn requester_counts_served_from_memory(metrics: &silo::metrics::Metrics) -> f64 {
+    metric_value_or_zero(
+        &gather_metrics_text(metrics),
+        &["silo_concurrency_requester_count_served_from_memory_total"],
+    )
 }
 
 #[silo::test]
 async fn arrivals_share_one_read_of_a_long_requester_counter() {
     // A reuse factor this large keeps the first read's value for the whole
     // test, whatever the read took.
-    let (one_read, folded) = operands_folded_by_arrivals(u32::MAX, "shared-read-q", 5).await;
+    let queue = "shared-read-q";
+    let (_tmp, shard, metrics) = open_shard_with_requester_count_reuse_factor(u32::MAX).await;
+    write_zero_sum_operands(&shard, queue, 600).await;
+    let one_read = operands_folded_by_one_read(&shard, queue).await;
+    assert!(
+        one_read >= 600,
+        "one read folds every unflushed operand, folded {one_read}"
+    );
+
+    let folded = operands_folded_by_arrivals(&shard, queue, 5).await;
     assert_eq!(
         folded, one_read,
         "five arrivals fold the counter's operands once between them"
     );
+    assert_eq!(requester_count_reads(&metrics), 1.0);
+    assert_eq!(requester_counts_served_from_memory(&metrics), 4.0);
+
+    metrics.update_slatedb_stats("test", shard.slatedb_metrics_recorder());
+    let exported = metric_value_or_zero(
+        &gather_metrics_text(&metrics),
+        &["silo_slatedb_merge_operator_read_operands_total"],
+    );
+    assert_eq!(exported, read_path_merge_operands(&shard) as f64);
 }
 
 #[silo::test]
 async fn zero_reuse_factor_reads_the_requester_counter_for_every_arrival() {
-    let (one_read, folded) = operands_folded_by_arrivals(0, "unshared-read-q", 5).await;
+    let queue = "unshared-read-q";
+    let (_tmp, shard, metrics) = open_shard_with_requester_count_reuse_factor(0).await;
+    write_zero_sum_operands(&shard, queue, 600).await;
+    let one_read = operands_folded_by_one_read(&shard, queue).await;
+
+    let folded = operands_folded_by_arrivals(&shard, queue, 5).await;
     assert_eq!(
         folded,
         5 * one_read,
         "each of five arrivals folds the counter's operands itself"
     );
+    assert_eq!(requester_count_reads(&metrics), 5.0);
+    assert_eq!(requester_counts_served_from_memory(&metrics), 0.0);
+}
+
+/// A memtable flush collapses a counter's operands into one, except those
+/// written since the oldest open transaction began. A recount holds a
+/// snapshot transaction open while it scans the queue's request rows, so
+/// operands written during it pass through the flush into an SST one by one,
+/// and a read folds all of them.
+#[silo::test]
+async fn arrivals_share_one_read_of_a_requester_counter_pinned_by_an_open_recount() {
+    let queue = "pinned-read-q";
+    let (_tmp, shard, _metrics) = open_shard_with_requester_count_reuse_factor(u32::MAX).await;
+
+    write_zero_sum_operands(&shard, queue, 600).await;
+    flush_memtable(&shard).await;
+    let collapsed = operands_folded_by_one_read(&shard, queue).await;
+    assert!(
+        collapsed < 10,
+        "with no transaction open the flush collapses the operands, a read folded {collapsed}"
+    );
+
+    let (opened_tx, opened_rx) = tokio::sync::oneshot::channel::<()>();
+    let (finish_tx, finish_rx) = tokio::sync::oneshot::channel::<()>();
+    let recount = tokio::spawn({
+        let shard = Arc::clone(&shard);
+        async move {
+            shard
+                .recount_requester_counter_for_test("-", "pinned-read-q", async {
+                    let _ = opened_tx.send(());
+                    let _ = finish_rx.await;
+                })
+                .await
+        }
+    });
+    opened_rx.await.expect("recount took its snapshot");
+
+    write_zero_sum_operands(&shard, queue, 600).await;
+    flush_memtable(&shard).await;
+    let pinned = operands_folded_by_one_read(&shard, queue).await;
+    assert!(
+        pinned >= 600,
+        "operands written under the recount's snapshot survive the flush, a read folded {pinned}"
+    );
+
+    let folded = operands_folded_by_arrivals(&shard, queue, 5).await;
+    assert_eq!(
+        folded, pinned,
+        "five arrivals fold the pinned operands once between them"
+    );
+
+    finish_tx.send(()).expect("recount still waiting");
+    assert_eq!(recount.await.expect("join recount").expect("recount"), 0);
+    let after_recount = operands_folded_by_one_read(&shard, queue).await;
+    assert!(
+        after_recount >= pinned,
+        "the operands stay in the SST once the recount is done, a read folded {after_recount}"
+    );
+}
+
+/// A hook for requester counter reads that counts them and holds each one
+/// until the test lets it through.
+struct GatedRequesterCountReads {
+    started: Arc<std::sync::atomic::AtomicUsize>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+impl GatedRequesterCountReads {
+    fn install(shard: &silo::job_store_shard::JobStoreShard) -> Self {
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let hook: silo::concurrency::RequesterCountReadHook = {
+            let started = Arc::clone(&started);
+            let gate = Arc::clone(&gate);
+            Arc::new(move || {
+                let started = Arc::clone(&started);
+                let gate = Arc::clone(&gate);
+                Box::pin(async move {
+                    started.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if let Ok(permit) = gate.acquire().await {
+                        permit.forget();
+                    }
+                })
+            })
+        };
+        shard.set_requester_count_read_hook_for_test(Some(hook));
+        Self { started, gate }
+    }
+
+    fn started(&self) -> usize {
+        self.started.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn let_through(&self, reads: usize) {
+        self.gate.add_permits(reads);
+    }
+}
+
+#[silo::test]
+async fn a_requester_count_read_finishes_after_its_caller_is_dropped() {
+    let queue = "dropped-caller-q";
+    let (_tmp, shard, metrics) = open_shard_with_requester_count_reuse_factor(u32::MAX).await;
+    drift_requester_counter(&shard, "-", queue, 3).await;
+    let reads = GatedRequesterCountReads::install(&shard);
+
+    {
+        let mut call = Box::pin(shard.requester_count_for_test("-", queue));
+        assert!(
+            futures::poll!(&mut call).is_pending(),
+            "the caller waits for the first read of the counter"
+        );
+    }
+    reads.let_through(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while requester_count_reads(&metrics) < 1.0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the read did not finish with no caller waiting on it"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    assert_eq!(
+        shard
+            .requester_count_for_test("-", queue)
+            .await
+            .expect("requester count"),
+        3
+    );
+    assert_eq!(
+        reads.started(),
+        1,
+        "the next caller gets the dropped caller's read, not a read of its own"
+    );
+}
+
+#[silo::test]
+async fn a_lapsed_requester_count_is_served_while_the_next_read_runs() {
+    let queue = "lapsed-count-q";
+    // The first read is held for 300 ms, so its value is current for at
+    // least 600 ms and covers a newer read for as long again.
+    let (_tmp, shard, _metrics) = open_shard_with_requester_count_reuse_factor(2).await;
+    drift_requester_counter(&shard, "-", queue, 1).await;
+    let reads = GatedRequesterCountReads::install(&shard);
+    let count = || async {
+        tokio::time::timeout(
+            std::time::Duration::from_millis(250),
+            shard.requester_count_for_test("-", queue),
+        )
+        .await
+        .map(|count| count.expect("requester count"))
+    };
+
+    let first = tokio::spawn({
+        let shard = Arc::clone(&shard);
+        async move { shard.requester_count_for_test("-", "lapsed-count-q").await }
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    reads.let_through(1);
+    assert_eq!(first.await.expect("join first call").expect("count"), 1);
+
+    // The counter moves on; callers keep getting the value that was read.
+    drift_requester_counter(&shard, "-", queue, 1).await;
+    assert_eq!(count().await, Ok(1), "the read's value is current");
+    assert_eq!(reads.started(), 1);
+
+    // Once the value lapses, a call starts the next read and is answered
+    // with the lapsed value without waiting for it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while reads.started() == 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no call started a second read"
+        );
+        assert_eq!(
+            count().await,
+            Ok(1),
+            "a call is answered from the last read while the value lapses"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        count().await,
+        Ok(1),
+        "a call during the second read is answered with the first read's value"
+    );
+    assert_eq!(reads.started(), 2, "one read runs at a time");
+
+    reads.let_through(1);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while count().await != Ok(2) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the second read's value was never served"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
 }

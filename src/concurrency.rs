@@ -1066,8 +1066,8 @@ pub const DEFAULT_REQUEST_WRITE_ABANDON_GRACE_MS: u64 = 10_000;
 /// core, however long the reads get and however many callers ask.
 pub const DEFAULT_REQUESTER_COUNT_REUSE_FACTOR: u32 = 20;
 
-/// Size of the requester count cache above which entries that hold no
-/// reusable read are dropped.
+/// Size of the requester count cache above which entries with neither a
+/// servable value nor a read in flight are dropped.
 const REQUESTER_COUNT_CACHE_PRUNE_LEN: usize = 4096;
 
 /// One read of a queue's durable requester counter.
@@ -1075,50 +1075,87 @@ const REQUESTER_COUNT_CACHE_PRUNE_LEN: usize = 4096;
 struct RequesterCountRead {
     value: i64,
     read_at: std::time::Instant,
-    /// How long after `read_at` the value is served in place of a new read.
+    /// How long after `read_at` the value answers calls without a newer
+    /// read being started.
     reuse_for: Duration,
 }
 
-/// The latest read of one queue's requester counter, shared by the callers
-/// that ask for the count while it is being read or is still reusable.
+impl RequesterCountRead {
+    /// Whether the value answers a call with no newer read needed.
+    fn is_current(&self) -> bool {
+        self.read_at.elapsed() < self.reuse_for
+    }
+
+    /// Whether the value answers a call while a newer read runs: for as long
+    /// again as it was current. A call that comes later than that waits for
+    /// the newer read, so a queue that went quiet is not answered with a
+    /// count from before the quiet spell.
+    fn covers_a_newer_read(&self) -> bool {
+        self.read_at.elapsed() < self.reuse_for.saturating_mul(2)
+    }
+}
+
+/// A read of a queue's requester counter running in its own task. Resolves
+/// to the count, or to `None` when the read failed or its task did not
+/// finish.
+type RequesterCountReading = Shared<BoxFuture<'static, Option<i64>>>;
+
+#[derive(Default)]
+struct RequesterCountState {
+    latest: Option<RequesterCountRead>,
+    reading: Option<RequesterCountReading>,
+}
+
+/// One queue's requester count as last read, and the read of it in flight.
 #[derive(Default)]
 struct RequesterCountSlot {
-    latest: Mutex<Option<RequesterCountRead>>,
-    /// Held across the read, so callers that arrive during it wait for its
-    /// answer in place of each reading the counter themselves.
-    reading: tokio::sync::Mutex<()>,
+    state: Mutex<RequesterCountState>,
 }
 
 impl RequesterCountSlot {
-    /// The latest read's value, while it is still within its reuse window.
-    fn reusable(&self) -> Option<i64> {
-        let latest = match self.latest.lock() {
-            Ok(guard) => *guard,
-            Err(poisoned) => *poisoned.into_inner(),
-        };
-        latest
-            .filter(|read| read.read_at.elapsed() < read.reuse_for)
-            .map(|read| read.value)
+    fn state(&self) -> std::sync::MutexGuard<'_, RequesterCountState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn record(&self, read: RequesterCountRead) {
-        match self.latest.lock() {
-            Ok(mut guard) => *guard = Some(read),
-            Err(poisoned) => *poisoned.into_inner() = Some(read),
-        }
+    /// Whether the slot holds nothing a later call could use.
+    fn is_spent(&self) -> bool {
+        let state = self.state();
+        state.reading.is_none() && !state.latest.is_some_and(|read| read.covers_a_newer_read())
     }
 }
 
-/// Read `(tenant, queue)`'s durable requester counter; a missing row is zero.
+/// Test-only: awaited at the start of every read of a queue's requester
+/// counter, inside the time the read is measured to take.
+pub type RequesterCountReadHook = Arc<dyn Fn() -> BoxFuture<'static, ()> + Send + Sync>;
+
+/// Read `(tenant, queue)`'s durable requester counter; a missing row is
+/// zero. Returns the count with how long the read took, which is also
+/// observed on the shard's requester count read histogram.
 async fn read_requester_counter(
     db: &InstrumentedDb,
     tenant: &str,
     queue: &str,
-) -> Result<i64, slatedb::Error> {
+    shard: &str,
+    metrics: Option<&Metrics>,
+    hook_for_test: Option<RequesterCountReadHook>,
+) -> (Result<i64, slatedb::Error>, Duration) {
+    let started = std::time::Instant::now();
+    if let Some(hook) = hook_for_test {
+        hook().await;
+    }
     let raw = db
         .get(&concurrency_requester_counter_key(tenant, queue))
-        .await?;
-    Ok(raw.map_or(0, |raw| decode_counter(&raw)))
+        .await;
+    let took = started.elapsed();
+    if let Some(metrics) = metrics {
+        metrics.record_requester_count_read(shard, took.as_secs_f64());
+    }
+    (
+        raw.map(|raw| raw.map_or(0, |raw| decode_counter(&raw))),
+        took,
+    )
 }
 
 /// The grant scanner's cold pending lane: (tenant, queue) entries seeded by
@@ -1325,12 +1362,15 @@ pub struct ConcurrencyManager {
     /// Test-only: receives the trace of every read of a queue's request
     /// rows.
     request_read_observer_for_test: Mutex<Option<RequestReadObserver>>,
-    /// Latest read of each queue's durable requester counter that is being
-    /// made or is still reusable. Key: `concurrency_counts_key(tenant,
+    /// Each queue's requester count as last read from its durable counter,
+    /// and the read of it in flight. Key: `concurrency_counts_key(tenant,
     /// queue)`. See [`Self::requester_count`].
-    requester_counts: DashMap<Vec<u8>, Arc<RequesterCountSlot>>,
+    requester_counts: Arc<DashMap<Vec<u8>, Arc<RequesterCountSlot>>>,
     /// See `GrantScannerConfig::requester_count_reuse_factor`.
     requester_count_reuse_factor: u32,
+    /// Test-only: awaited at the start of every read of a queue's requester
+    /// counter.
+    requester_count_read_hook_for_test: Mutex<Option<RequesterCountReadHook>>,
 }
 
 /// Memoized per-hop durable reads for `next_hop_should_skip`, keyed by the
@@ -1439,32 +1479,53 @@ impl ConcurrencyManager {
             request_row_locks: Arc::new(RequestRowLocks::default()),
             request_floors,
             request_read_observer_for_test: Mutex::new(None),
-            requester_counts: DashMap::new(),
+            requester_counts: Arc::new(DashMap::new()),
             requester_count_reuse_factor: scanner.requester_count_reuse_factor,
+            requester_count_read_hook_for_test: Mutex::new(None),
         }
     }
 
     /// The durable requester counter of `(tenant, queue)`: the number of
     /// request rows the queue holds, as far as the counter knows.
     ///
-    /// The counter is a merge key. Every request row written or deleted adds
-    /// an operand to it, and the operands stay separate entries in SlateDB's
-    /// memtable until the memtable is flushed, so one read folds every
-    /// operand written since then. On a queue with steady request traffic
-    /// that is tens of thousands of operands and milliseconds of CPU per
-    /// read.
+    /// The counter is a merge key: every request row written or deleted adds
+    /// an operand to it, and one read folds every operand SlateDB has not
+    /// yet collapsed into a single value. SlateDB collapses operands when it
+    /// flushes the memtable and when it compacts SSTs, and neither collapses
+    /// an operand newer than the oldest open transaction or snapshot. A read
+    /// therefore folds the queue's request traffic since the last memtable
+    /// flush or since the oldest open transaction began, whichever is
+    /// longer ago. `JobStoreShard::recount_requester_counter` holds a
+    /// snapshot transaction open while it scans a queue's request rows. For
+    /// as long as such a scan runs, every queue on the shard with request
+    /// traffic keeps each operand it writes, a read of a busy queue's
+    /// counter can cost tens of milliseconds of CPU, and the operands that
+    /// reached SSTs in that time stay there until a compaction rewrites
+    /// them.
     ///
-    /// A read is therefore shared. Callers that ask while a read is running
-    /// wait for it, and its value is then served from memory for
-    /// `requester_count_reuse_factor` times as long as the read took. A read
-    /// that took microseconds is reused for microseconds, so a short counter
-    /// is read on effectively every call; a read that took 10 ms is reused
-    /// for `10 ms * factor`. A served value misses request rows written or
-    /// deleted since its read. The callers use the count to decide whether
-    /// an arrival yields a free slot to waiters, whether to schedule a
-    /// floating limit refresh, and whether the scanner skips a saturated
-    /// next hop; each tolerates a count that lags, as each already tolerates
-    /// a row in an uncommitted batch.
+    /// The count is therefore read at a bounded rate and off the callers'
+    /// path:
+    ///
+    /// - Reads of one queue's counter run one at a time, each in its own
+    ///   task, so a read finishes and its value is kept when the caller that
+    ///   started it is dropped.
+    /// - A read's value answers calls from memory for
+    ///   `requester_count_reuse_factor` times as long as the read took. A
+    ///   read that took microseconds is reused for microseconds, so a short
+    ///   counter is read on effectively every call; a read that took 10 ms
+    ///   is reused for `10 ms * factor`.
+    /// - The first call after that starts the next read. Calls are answered
+    ///   with the previous value while it runs, for as long again as the
+    ///   value was reused. A caller waits for a read only when there is no
+    ///   value that recent: on the first call for a queue, and on the first
+    ///   call after the queue went quiet.
+    ///
+    /// A served value misses request rows written or deleted since its read,
+    /// which was at most twice the reuse time ago. The callers use the count
+    /// to decide whether an arrival yields a free slot to waiters, whether
+    /// to schedule a floating limit refresh, and whether the scanner skips a
+    /// saturated next hop; each tolerates a count that lags, as each already
+    /// tolerates a row in an uncommitted batch.
     pub(crate) async fn requester_count(
         &self,
         db: &InstrumentedDb,
@@ -1472,15 +1533,14 @@ impl ConcurrencyManager {
         queue: &str,
     ) -> Result<i64, slatedb::Error> {
         if self.requester_count_reuse_factor == 0 {
-            return read_requester_counter(db, tenant, queue).await;
+            return self.read_requester_counter(db, tenant, queue).await;
         }
         let key = concurrency_counts_key(tenant, queue);
         let slot = match self.requester_counts.get(&key) {
             Some(slot) => Arc::clone(slot.value()),
             None => {
                 if self.requester_counts.len() >= REQUESTER_COUNT_CACHE_PRUNE_LEN {
-                    self.requester_counts
-                        .retain(|_, slot| Arc::strong_count(slot) > 1 || slot.reusable().is_some());
+                    self.requester_counts.retain(|_, slot| !slot.is_spent());
                 }
                 Arc::clone(
                     self.requester_counts
@@ -1490,32 +1550,133 @@ impl ConcurrencyManager {
                 )
             }
         };
-        if let Some(value) = slot.reusable() {
+        let reading = {
+            let mut state = slot.state();
+            if let Some(read) = state.latest.filter(RequesterCountRead::is_current) {
+                self.note_requester_count_served_from_memory();
+                return Ok(read.value);
+            }
+            let reading = match &state.reading {
+                Some(reading) => reading.clone(),
+                None => {
+                    let reading = self.spawn_requester_count_read(db, tenant, queue, key, &slot);
+                    state.reading = Some(reading.clone());
+                    reading
+                }
+            };
+            if let Some(read) = state.latest.filter(RequesterCountRead::covers_a_newer_read) {
+                self.note_requester_count_served_from_memory();
+                return Ok(read.value);
+            }
+            reading
+        };
+        if let Some(value) = reading.clone().await {
             return Ok(value);
         }
-        let _reading = slot.reading.lock().await;
-        // The read this call waited for may have just finished.
-        if let Some(value) = slot.reusable() {
-            return Ok(value);
+        // The shared read failed or its task did not finish. Read the
+        // counter here, so this caller gets the count or the error itself.
+        {
+            let mut state = slot.state();
+            if state
+                .reading
+                .as_ref()
+                .is_some_and(|current| current.ptr_eq(&reading))
+            {
+                state.reading = None;
+            }
         }
-        let started = std::time::Instant::now();
-        let value = read_requester_counter(db, tenant, queue).await?;
-        let read_at = std::time::Instant::now();
-        let reuse_for = read_at
-            .duration_since(started)
-            .saturating_mul(self.requester_count_reuse_factor);
-        slot.record(RequesterCountRead {
-            value,
-            read_at,
-            reuse_for,
+        self.read_requester_counter(db, tenant, queue).await
+    }
+
+    /// Start a read of `(tenant, queue)`'s requester counter in its own
+    /// task. The task records the value in `slot` and clears the slot's
+    /// in-flight read; the returned future resolves to the value for the
+    /// callers that wait on it.
+    fn spawn_requester_count_read(
+        &self,
+        db: &InstrumentedDb,
+        tenant: &str,
+        queue: &str,
+        key: Vec<u8>,
+        slot: &Arc<RequesterCountSlot>,
+    ) -> RequesterCountReading {
+        let db = db.clone();
+        let tenant = tenant.to_string();
+        let queue = queue.to_string();
+        let shard = self.shard.clone();
+        let metrics = self.metrics.clone();
+        let hook = self.requester_count_read_hook_for_test();
+        let reuse_factor = self.requester_count_reuse_factor;
+        let slot = Arc::clone(slot);
+        let slots = Arc::clone(&self.requester_counts);
+        let read = tokio::spawn(async move {
+            let (result, took) =
+                read_requester_counter(&db, &tenant, &queue, &shard, metrics.as_ref(), hook).await;
+            let reuse_for = took.saturating_mul(reuse_factor);
+            {
+                let mut state = slot.state();
+                state.reading = None;
+                if let Ok(value) = &result {
+                    state.latest = Some(RequesterCountRead {
+                        value: *value,
+                        read_at: std::time::Instant::now(),
+                        reuse_for,
+                    });
+                }
+            }
+            if reuse_for.is_zero() {
+                // Nothing to serve from memory: only the callers already
+                // waiting on this read need it.
+                slots.remove_if(&key, |_, current| Arc::ptr_eq(current, &slot));
+            }
+            result.ok()
         });
-        if reuse_for.is_zero() {
-            // Nothing to reuse: only callers already waiting on this slot
-            // need it.
-            self.requester_counts
-                .remove_if(&key, |_, current| Arc::ptr_eq(current, &slot));
+        read.map(|joined| joined.ok().flatten()).boxed().shared()
+    }
+
+    /// Read `(tenant, queue)`'s requester counter in the caller's own
+    /// future.
+    async fn read_requester_counter(
+        &self,
+        db: &InstrumentedDb,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<i64, slatedb::Error> {
+        read_requester_counter(
+            db,
+            tenant,
+            queue,
+            &self.shard,
+            self.metrics.as_ref(),
+            self.requester_count_read_hook_for_test(),
+        )
+        .await
+        .0
+    }
+
+    fn note_requester_count_served_from_memory(&self) {
+        if let Some(metrics) = &self.metrics {
+            metrics.record_requester_count_served_from_memory(&self.shard);
         }
-        Ok(value)
+    }
+
+    /// Test-only: install or clear the hook awaited at the start of every
+    /// read of a queue's requester counter.
+    pub(crate) fn set_requester_count_read_hook_for_test(
+        &self,
+        hook: Option<RequesterCountReadHook>,
+    ) {
+        *self
+            .requester_count_read_hook_for_test
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+    }
+
+    fn requester_count_read_hook_for_test(&self) -> Option<RequesterCountReadHook> {
+        self.requester_count_read_hook_for_test
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Append a deferred concurrency request record and its requester
