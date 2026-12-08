@@ -561,6 +561,8 @@ impl JobStoreShard {
                         .grant_scanner_request_floor_rebuild_interval_ms,
                     request_write_abandon_grace_ms:
                         crate::concurrency::DEFAULT_REQUEST_WRITE_ABANDON_GRACE_MS,
+                    requester_count_reuse_factor:
+                        crate::concurrency::DEFAULT_REQUESTER_COUNT_REUSE_FACTOR,
                 },
                 concurrency_reconcile_scan_slice: cfg.concurrency_reconcile_scan_slice,
                 holder_drift_scan_slice: cfg.holder_drift_scan_slice,
@@ -1675,6 +1677,33 @@ impl JobStoreShard {
     #[doc(hidden)]
     pub fn set_grant_scan_hook_for_test(&self, hook: Option<crate::concurrency::GrantScanHook>) {
         self.concurrency.set_grant_scan_hook_for_test(hook);
+    }
+
+    /// Test-only: install or clear the hook awaited at the start of every
+    /// read of a concurrency queue's durable requester counter, inside the
+    /// time the read is measured to take.
+    #[doc(hidden)]
+    pub fn set_requester_count_read_hook_for_test(
+        &self,
+        hook: Option<crate::concurrency::RequesterCountReadHook>,
+    ) {
+        self.concurrency
+            .set_requester_count_read_hook_for_test(hook);
+    }
+
+    /// Test-only: `(tenant, queue)`'s requester count as the enqueue, floating
+    /// refresh and grant scanner decisions get it. See
+    /// [`crate::concurrency::ConcurrencyManager::requester_count`].
+    #[doc(hidden)]
+    pub async fn requester_count_for_test(
+        &self,
+        tenant: &str,
+        queue: &str,
+    ) -> Result<i64, JobStoreShardError> {
+        Ok(self
+            .concurrency
+            .requester_count(&self.db, tenant, queue)
+            .await?)
     }
 
     /// Test-only: install or clear the observer that receives the trace of

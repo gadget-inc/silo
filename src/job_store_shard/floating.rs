@@ -10,13 +10,11 @@ use crate::codec::{
     encode_refresh_index_row,
 };
 use crate::job::{FloatingConcurrencyLimit, FloatingLimitState, JobView};
-use crate::job_store_shard::counters::decode_counter;
 use crate::job_store_shard::helpers::{DbWriteBatcher, WriteBatcher, now_epoch_ms};
 use crate::job_store_shard::{JobStoreShard, JobStoreShardError, ScheduledRefreshes};
 use crate::keys::{
-    concurrency_requester_counter_key, end_bound, floating_limit_state_key, job_info_key,
-    leased_task_key, parse_refresh_task_key, refresh_task_group_prefix, refresh_task_key,
-    refresh_tasks_prefix,
+    end_bound, floating_limit_state_key, job_info_key, leased_task_key, parse_refresh_task_key,
+    refresh_task_group_prefix, refresh_task_key, refresh_tasks_prefix,
 };
 use crate::request_floor::RequestRead;
 use crate::task::{DEFAULT_LEASE_MS, LeaseRecord, LeasedRefreshTask, Task};
@@ -346,12 +344,14 @@ impl JobStoreShard {
         !in_backoff
     }
 
-    /// Whether a request is waiting on `(tenant, queue_key)`, answered by one
-    /// point read of the queue's durable requester counter. The counter is
-    /// merged in the batch that writes or deletes each request row, so the
-    /// answer costs the same however many deleted rows the request range
-    /// still holds. A request row in an uncommitted batch is not counted;
-    /// a caller holding one supplies that waiter signal itself.
+    /// Whether a request is waiting on `(tenant, queue_key)`, answered from
+    /// the queue's durable requester counter. The counter is merged in the
+    /// batch that writes or deletes each request row, so the answer does not
+    /// scan the request range and its deleted rows. The count comes through
+    /// [`crate::concurrency::ConcurrencyManager::requester_count`], which
+    /// shares one read of the counter between callers. A request row in an
+    /// uncommitted batch is not counted; a caller holding one supplies that
+    /// waiter signal itself.
     ///
     /// The answer is as good as the counter, which can drift from the rows
     /// until `recount_requester_counter` re-derives it on the counter
@@ -376,11 +376,10 @@ impl JobStoreShard {
         tenant: &str,
         queue_key: &str,
     ) -> Result<bool, JobStoreShardError> {
-        let counter_key = concurrency_requester_counter_key(tenant, queue_key);
-        let waiting = match self.db.get(&counter_key).await? {
-            Some(raw) => decode_counter(&raw),
-            None => 0,
-        };
+        let waiting = self
+            .concurrency
+            .requester_count(&self.db, tenant, queue_key)
+            .await?;
         Ok(waiting > 0)
     }
 

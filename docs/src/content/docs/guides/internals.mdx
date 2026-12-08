@@ -258,13 +258,31 @@ The in-memory counts are **lazily hydrated**: the first time a queue is accessed
 
 The tricky part is keeping in-memory counts consistent with durable state. We use an **optimistic reservation** strategy: in-memory counts are updated *before* the DB write, and if the write fails, the caller must invoke explicit rollback methods. This eliminates any TOCTOU window where two concurrent operations could both see available capacity and double-grant.
 
+### Requester count reads
+
+Three decisions ask how many requests a queue holds: whether an arriving job leaves a free slot to the waiters, whether an enqueue schedules a floating limit refresh, and whether the grant scanner defers a candidate whose next queue is saturated. Each reads the queue's durable requester counter.
+
+The counter is a SlateDB merge key. Every request written or deleted adds an operand to it, and a read folds every operand SlateDB has not yet collapsed into a single value. SlateDB collapses operands when it flushes the memtable and when it compacts SSTs, and neither step collapses an operand newer than the oldest open transaction or snapshot. A read therefore folds the queue's request traffic since the last memtable flush or since the oldest open transaction began, whichever is longer ago.
+
+The requester recount that counter reconciliation (`counter_reconciliation_seconds`) runs for each queue holds a snapshot transaction open while it scans that queue's request rows. For as long as one recount's scan takes, the counter of every queue on the shard gathers operands at the rate of that queue's request traffic: the operands pass through memtable flushes into SSTs one by one and stay there until a compaction rewrites them. A queue that writes and grants a few hundred requests a second through a scan of several minutes ends up with a counter of hundreds of thousands of operands, and one read of it costs tens of milliseconds of CPU.
+
+The count is therefore read at a bounded rate, and off its callers' path:
+
+- Reads of one queue's counter run one at a time, each in its own task. A read completes and its value is kept when the caller that started it goes away.
+- A read's value answers calls from memory for 20 times as long as the read took: a read that took 20 µs is reused for 0.4 ms, so a short counter is read on effectively every call, and a read that took 10 ms is reused for 200 ms.
+- The first call after that starts the next read, and calls are answered with the previous value while it runs, for as long again. A caller waits for a read only when no value that recent exists: on the first call for a queue, and on the first call after the queue went quiet.
+
+Reading one queue's counter takes at most about a twentieth of one core, whatever the rate of arrivals and however long the counter's chain of operands. A served count leaves out requests written or granted since its read, which was at most 40 times the read's duration earlier; the three decisions tolerate that as they tolerate a requester in an uncommitted batch.
+
+This bounds what a long counter costs to read; it does not shorten the counter. A recount holds its snapshot for the whole of its scan, and the reads made in that time, though few, each fold the full chain. The [requester count metrics](/guides/observability#concurrency-metrics) show when that is happening.
+
 ### Enqueue flow
 
 When a job with concurrency limits is enqueued, limits are processed sequentially:
 
 1. **Immediate grant**: Check the in-memory holder count against `max_concurrency`. If there's room and no job is waiting on the queue, atomically reserve a slot in memory, write a holder record to the batch, and advance to the next limit.
 
-2. **Queued**: If the queue is full and the job is ready to run now, write a requester record to the batch. No task goes in the task queue — the job is parked until a slot opens. A job that finds room while the queue's requester counter is above zero is queued the same way, so the free slot goes to the grant scanner's pick and not to whichever job arrived last; the grant scanner is nudged for the queue once the requester record is durable. A due `RequestTicket` and a chain reaching its next queue follow the same rule. The counter is a durable read, so a requester still in an uncommitted batch is not seen. Slots in the live-headroom share (`grant_scanner_live_headroom_fraction`), which the scanner never fills, are still taken by arriving jobs directly.
+2. **Queued**: If the queue is full and the job is ready to run now, write a requester record to the batch. No task goes in the task queue — the job is parked until a slot opens. A job that finds room while the queue's requester counter is above zero is queued the same way, so the free slot goes to the grant scanner's pick and not to whichever job arrived last; the grant scanner is nudged for the queue once the requester record is durable. A due `RequestTicket` and a chain reaching its next queue follow the same rule. The counter is a durable read, so a requester still in an uncommitted batch is not seen, and reads of one queue's counter are shared (see [Requester count reads](#requester-count-reads)). Slots in the live-headroom share (`grant_scanner_live_headroom_fraction`), which the scanner never fills, are still taken by arriving jobs directly.
 
 3. **Future-scheduled**: If the queue is full and the job has a future start time, write a `RequestTicket` task to the task queue at that start time. When it fires, it re-attempts the grant.
 

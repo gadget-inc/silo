@@ -518,6 +518,8 @@ impl ShardFactory {
                                 .grant_scanner_request_floor_rebuild_interval_ms,
                             request_write_abandon_grace_ms:
                                 crate::concurrency::DEFAULT_REQUEST_WRITE_ABANDON_GRACE_MS,
+                            requester_count_reuse_factor:
+                                crate::concurrency::DEFAULT_REQUESTER_COUNT_REUSE_FACTOR,
                         },
                         concurrency_reconcile_scan_slice: template.concurrency_reconcile_scan_slice,
                         holder_drift_scan_slice: template.holder_drift_scan_slice,
@@ -1560,6 +1562,8 @@ impl ShardFactory {
                         .grant_scanner_request_floor_rebuild_interval_ms,
                     request_write_abandon_grace_ms:
                         crate::concurrency::DEFAULT_REQUEST_WRITE_ABANDON_GRACE_MS,
+                    requester_count_reuse_factor:
+                        crate::concurrency::DEFAULT_REQUESTER_COUNT_REUSE_FACTOR,
                 },
                 concurrency_reconcile_scan_slice: self.template.concurrency_reconcile_scan_slice,
                 holder_drift_scan_slice: self.template.holder_drift_scan_slice,
