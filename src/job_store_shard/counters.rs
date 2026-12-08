@@ -859,18 +859,26 @@ impl JobStoreShard {
     /// rows and merge the difference. Returns the delta applied, `0` when the
     /// counter was already correct.
     ///
-    /// The count and the counter read share one storage snapshot inside a
-    /// snapshot-isolation transaction, so the delta is exact for that
-    /// instant. Every other writer of the counter only merges signed deltas,
-    /// and merge is commutative, so requests enqueued, granted or cancelled
-    /// after the snapshot still land on the corrected value. Snapshot
-    /// isolation detects write-write conflicts only, and the counter key is
-    /// excluded from conflict detection like every other counter merge, so
-    /// the commit cannot fail on concurrent traffic. Recounts on one shard
-    /// are serialized from snapshot to commit, since a second recount that
-    /// snapshotted the same drift would merge the same delta again. A
-    /// counter row with no live request rows is corrected to zero; the row
-    /// is kept.
+    /// The counter read and the scan of the request rows are opened in one
+    /// snapshot-isolation transaction, so both see the queue as of one
+    /// instant and the delta is exact for it. The transaction is dropped as
+    /// soon as the scan is open, before any row is counted: the scan reads
+    /// the SlateDB state it captured when it was opened, bounded by the
+    /// transaction's sequence number, and needs nothing from the transaction
+    /// after that. An open transaction keeps SlateDB from collapsing every
+    /// merge operand written on the shard after it began (see
+    /// [`crate::concurrency::ConcurrencyManager::requester_count`]), so the
+    /// recount holds one for a counter read and a scan open, not for a count
+    /// that takes as long as the queue's request range is long.
+    ///
+    /// Every other writer of the counter only merges signed deltas, and
+    /// merge is commutative, so requests enqueued, granted or cancelled after
+    /// that instant still land on the corrected value, and the correction is
+    /// itself one merged delta that cannot conflict with them. Recounts on
+    /// one shard are serialized from snapshot to correction, since a second
+    /// recount that snapshotted the same drift would merge the same delta
+    /// again. A counter row with no live request rows is corrected to zero;
+    /// the row is kept.
     pub async fn recount_requester_counter(
         &self,
         tenant: &str,
@@ -881,9 +889,9 @@ impl JobStoreShard {
     }
 
     /// Test-only: [`Self::recount_requester_counter`] that awaits
-    /// `after_snapshot` once the live rows and the counter have been read and
-    /// before the correction is merged, so a test can land concurrent writes
-    /// inside that window.
+    /// `after_snapshot` once the counter has been read and the scan of the
+    /// request rows is open, before any row is counted, so a test can land
+    /// concurrent writes and flushes inside that window.
     #[doc(hidden)]
     pub async fn recount_requester_counter_for_test<F>(
         &self,
@@ -908,34 +916,36 @@ impl JobStoreShard {
         F: Future<Output = ()>,
     {
         let _serialized = self.requester_recount_lock.lock().await;
-        let txn = self.db.begin(IsolationLevel::Snapshot).await?;
 
-        let start = concurrency_request_prefix(tenant, queue);
-        let end = end_bound(&start);
-        let mut iter = txn.scan::<Vec<u8>, _>(start..end).await?;
+        let counter_key = concurrency_requester_counter_key(tenant, queue);
+        let (previous, mut iter) = {
+            let txn = self.db.begin(IsolationLevel::Snapshot).await?;
+            let previous = match txn.get(&counter_key).await? {
+                Some(bytes) => decode_counter(&bytes),
+                None => 0,
+            };
+            let start = concurrency_request_prefix(tenant, queue);
+            let end = end_bound(&start);
+            let iter = txn.scan::<Vec<u8>, _>(start..end).await?;
+            (previous, iter)
+        };
+
+        after_snapshot.await;
+
         let mut live_rows: i64 = 0;
         while let Some(kv) = iter.next().await? {
             if parse_concurrency_request_key(&kv.key).is_some() {
                 live_rows += 1;
             }
         }
-
-        let counter_key = concurrency_requester_counter_key(tenant, queue);
-        let previous = match txn.get(&counter_key).await? {
-            Some(bytes) => decode_counter(&bytes),
-            None => 0,
-        };
-
-        after_snapshot.await;
+        drop(iter);
 
         let delta = live_rows.saturating_sub(previous);
         if delta == 0 {
             return Ok(0);
         }
 
-        txn.merge(&counter_key, encode_counter(delta))?;
-        txn.unmark_write([counter_key.as_slice()])?;
-        txn.commit().await?;
+        self.db.merge(&counter_key, encode_counter(delta)).await?;
 
         tracing::warn!(
             shard = %self.name,
