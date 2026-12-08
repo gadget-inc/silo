@@ -1614,3 +1614,92 @@ async fn cancel_arriving_mid_pass_removes_the_rate_limit_check_and_its_holder() 
     assert_queue_settled(&shard, queue, 0).await;
     assert_cancelled_with_nothing_pending(&shard, "waiter").await;
 }
+
+/// Merge operands SlateDB has folded while serving reads on this shard.
+fn read_path_merge_operands(shard: &silo::job_store_shard::JobStoreShard) -> u64 {
+    let snapshot = shard.slatedb_metrics_recorder().snapshot();
+    match snapshot
+        .by_name_and_labels("slatedb.merge_operator_operands", &[("path", "read")])
+        .map(|metric| &metric.value)
+    {
+        Some(slatedb_common::metrics::MetricValue::Counter(v)) => *v,
+        _ => 0,
+    }
+}
+
+/// Give `queue`'s requester counter a long run of unflushed merge operands
+/// that sum to zero, as a queue whose requests are written and granted at a
+/// steady rate has between memtable flushes. Then send `arrivals` jobs to the
+/// queue while it has free slots, so each one asks whether anyone is waiting.
+/// Returns the operands one direct read of the counter folds and the
+/// operands the arrivals' reads folded between them.
+async fn operands_folded_by_arrivals(
+    requester_count_reuse_factor: u32,
+    queue: &str,
+    arrivals: usize,
+) -> (u64, u64) {
+    let (_tmp, shard, _metrics) =
+        open_temp_shard_with_grant_scanner_config(silo::concurrency::GrantScannerConfig {
+            requester_count_reuse_factor,
+            ..Default::default()
+        })
+        .await;
+    shard.stop_grant_scanner();
+
+    futures::future::join_all((0..600).map(|i| {
+        let delta = if i % 2 == 0 { 1 } else { -1 };
+        drift_requester_counter(&shard, "-", queue, delta)
+    }))
+    .await;
+
+    let before_direct_read = read_path_merge_operands(&shard);
+    assert_eq!(requester_count(&shard, "-", queue).await, 0);
+    let one_read = read_path_merge_operands(&shard) - before_direct_read;
+    assert!(
+        one_read >= 600,
+        "one read folds every unflushed operand, folded {one_read}"
+    );
+
+    let before_arrivals = read_path_merge_operands(&shard);
+    for i in 0..arrivals {
+        shard
+            .enqueue(
+                "-",
+                Some(format!("{queue}-arrival-{i}")),
+                10,
+                now_ms(),
+                None,
+                test_helpers::msgpack_payload(&serde_json::json!({})),
+                vec![Limit::Concurrency(ConcurrencyLimit {
+                    key: queue.to_string(),
+                    max_concurrency: (arrivals + 1) as u32,
+                })],
+                None,
+                "default",
+            )
+            .await
+            .expect("enqueue arrival");
+    }
+    (one_read, read_path_merge_operands(&shard) - before_arrivals)
+}
+
+#[silo::test]
+async fn arrivals_share_one_read_of_a_long_requester_counter() {
+    // A reuse factor this large keeps the first read's value for the whole
+    // test, whatever the read took.
+    let (one_read, folded) = operands_folded_by_arrivals(u32::MAX, "shared-read-q", 5).await;
+    assert_eq!(
+        folded, one_read,
+        "five arrivals fold the counter's operands once between them"
+    );
+}
+
+#[silo::test]
+async fn zero_reuse_factor_reads_the_requester_counter_for_every_arrival() {
+    let (one_read, folded) = operands_folded_by_arrivals(0, "unshared-read-q", 5).await;
+    assert_eq!(
+        folded,
+        5 * one_read,
+        "each of five arrivals folds the counter's operands itself"
+    );
+}
