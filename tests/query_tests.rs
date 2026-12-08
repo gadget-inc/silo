@@ -431,11 +431,7 @@ async fn sql_status_and_prefix_id() {
         enqueue_job(&shard, id, 10, now).await;
     }
     // Make two jobs Running
-    shard
-        .dequeue("w", "default", 2)
-        .await
-        .expect("dequeue")
-        .tasks;
+    dequeue_tasks_until(&shard, "w", "default", 2).await;
 
     let sql = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("new ShardQueryEngine");
     let got = query_ids(&sql, "SELECT id FROM jobs WHERE tenant='-' AND status_kind='Running' AND id LIKE 'job_%' ORDER BY id").await;
@@ -639,11 +635,7 @@ async fn sql_metadata_with_status_and_id_prefix() {
     }
 
     // Make two jobs Running (app_1 and app_2 by priority order)
-    shard
-        .dequeue("w", "default", 2)
-        .await
-        .expect("dequeue")
-        .tasks;
+    dequeue_tasks_until(&shard, "w", "default", 2).await;
 
     let sql = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("new ShardQueryEngine");
     let got = query_ids(&sql, "SELECT id FROM jobs WHERE tenant='-' AND array_contains(element_at(metadata, 'version'), 'v1') AND status_kind='Running' AND id LIKE 'app_%' ORDER BY id").await;
@@ -3283,12 +3275,7 @@ async fn sql_state_filter_shape_scanned_keys_bounded_by_matches() {
     for i in 0..40 {
         enqueue_job(&shard, &format!("done{i:02}"), 1, now).await;
     }
-    let tasks = shard
-        .dequeue("w", "default", 40)
-        .await
-        .expect("dequeue")
-        .tasks;
-    assert_eq!(tasks.len(), 40);
+    let tasks = dequeue_tasks_until(&shard, "w", "default", 40).await;
     for task in &tasks {
         shard
             .report_attempt_outcome(
@@ -3678,12 +3665,7 @@ async fn sql_queue_stats_pending_shape_scans_only_matching_entries() {
     for i in 0..40 {
         enqueue_job(&shard, &format!("done{i:02}"), 1, now).await;
     }
-    let tasks = shard
-        .dequeue("w", "default", 40)
-        .await
-        .expect("dequeue")
-        .tasks;
-    assert_eq!(tasks.len(), 40);
+    let tasks = dequeue_tasks_until(&shard, "w", "default", 40).await;
     for task in &tasks {
         shard
             .report_attempt_outcome(
@@ -3735,20 +3717,17 @@ async fn sql_multi_status_scanned_keys_bounded_by_matches() {
     let (_tmp, shard, metrics) = open_temp_shard_with_metrics().await;
     let now = now_ms();
 
+    // Matching: 3 Succeeded + 2 Failed. They are enqueued ahead of the bulk
+    // they sort ahead of, so the five tasks leased below are theirs however
+    // much of the task range the broker has buffered at each dequeue.
+    for i in 0..5 {
+        enqueue_job(&shard, &format!("term{i}"), 1, now).await;
+    }
     // Bulk: 60 Waiting jobs that must NOT be visited.
     for i in 0..60 {
         enqueue_job(&shard, &format!("bulk{i:02}"), 50, now).await;
     }
-    // Matching: 3 Succeeded + 2 Failed.
-    for i in 0..5 {
-        enqueue_job(&shard, &format!("term{i}"), 1, now).await;
-    }
-    let tasks = shard
-        .dequeue("w", "default", 5)
-        .await
-        .expect("dequeue")
-        .tasks;
-    assert_eq!(tasks.len(), 5);
+    let tasks = dequeue_tasks_until(&shard, "w", "default", 5).await;
     for (i, task) in tasks.iter().enumerate() {
         let outcome = if i < 3 {
             silo::job_attempt::AttemptOutcome::Success { result: vec![] }
@@ -3794,12 +3773,7 @@ async fn sql_multi_status_limit_stops_early_across_ranges() {
     for i in 0..30 {
         enqueue_job(&shard, &format!("s{i:02}"), 2, now).await;
     }
-    let tasks = shard
-        .dequeue("w", "default", 3)
-        .await
-        .expect("dequeue")
-        .tasks;
-    assert_eq!(tasks.len(), 3);
+    let tasks = dequeue_tasks_until(&shard, "w", "default", 3).await;
     for task in &tasks {
         shard
             .report_attempt_outcome(
@@ -3812,12 +3786,7 @@ async fn sql_multi_status_limit_stops_early_across_ranges() {
             .await
             .expect("report error");
     }
-    let tasks = shard
-        .dequeue("w", "default", 30)
-        .await
-        .expect("dequeue")
-        .tasks;
-    assert_eq!(tasks.len(), 30);
+    let tasks = dequeue_tasks_until(&shard, "w", "default", 30).await;
     for task in &tasks {
         shard
             .report_attempt_outcome(
@@ -5708,12 +5677,7 @@ async fn sql_queue_counts_fixed_concurrency_limit() {
         }
 
         // Dequeue 2 jobs to fill concurrency slots
-        let result = shard.dequeue("w1", "default", 2).await.expect("dequeue");
-        assert_eq!(
-            result.tasks.len(),
-            2,
-            "should dequeue 2 jobs (concurrency limit)"
-        );
+        dequeue_tasks_until(&shard, "w1", "default", 2).await;
 
         let sql = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("new ShardQueryEngine");
         let batches = sql
@@ -5765,8 +5729,7 @@ async fn sql_queue_counts_holders_only_no_requesters() {
         }
 
         // Dequeue both — both get immediate grants since limit is 5
-        let result = shard.dequeue("w1", "default", 2).await.expect("dequeue");
-        assert_eq!(result.tasks.len(), 2);
+        dequeue_tasks_until(&shard, "w1", "default", 2).await;
 
         let sql = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("new ShardQueryEngine");
         let batches = sql
@@ -5905,8 +5868,7 @@ async fn sql_queue_counts_multiple_queues() {
             .expect("enqueue floating");
 
         // Dequeue both
-        let result = shard.dequeue("w1", "default", 2).await.expect("dequeue");
-        assert_eq!(result.tasks.len(), 2);
+        dequeue_tasks_until(&shard, "w1", "default", 2).await;
 
         let sql = ShardQueryEngine::new(Arc::clone(&shard), "jobs").expect("new ShardQueryEngine");
         let batches = sql
