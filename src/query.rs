@@ -608,6 +608,11 @@ pub enum JobsScanStrategy {
         tenant: Option<String>,
         key: String,
         value: String,
+        /// A lower bound on the job id (`id > x` or `id >= x`). The metadata
+        /// index orders a value's entries by job id, so a tenant-scoped scan
+        /// starts at the bound instead of the value's first entry: a caller
+        /// paging by id never rereads the entries before its cursor.
+        id_lower: Option<IdLowerBound>,
     },
     /// Scan the metadata index for a key with a value prefix
     MetadataPrefix {
@@ -654,6 +659,48 @@ pub enum JobsScanStrategy {
     },
     /// Full scan (no index-backed filter)
     FullScan { tenant: Option<String> },
+}
+
+/// A lower bound on the job id taken from an `id > x` or `id >= x` predicate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdLowerBound {
+    pub id: String,
+    pub inclusive: bool,
+}
+
+impl IdLowerBound {
+    /// Keep the tighter of two lower bounds: the larger id, and when the ids
+    /// are equal the exclusive one.
+    fn tighten(self, other: IdLowerBound) -> IdLowerBound {
+        match self.id.cmp(&other.id) {
+            std::cmp::Ordering::Greater => self,
+            std::cmp::Ordering::Less => other,
+            std::cmp::Ordering::Equal => IdLowerBound {
+                inclusive: self.inclusive && other.inclusive,
+                ..self
+            },
+        }
+    }
+}
+
+/// Parse `id > '<literal>'` or `id >= '<literal>'` (either operand order) into
+/// a lower bound on the job id.
+fn parse_id_lower_bound(expr: &Expr) -> Option<IdLowerBound> {
+    let (col, op, id) = parse_string_comparison_filter(expr)?;
+    if col.rsplit('.').next() != Some("id") {
+        return None;
+    }
+    match op {
+        StringComparisonOp::Gt => Some(IdLowerBound {
+            id,
+            inclusive: false,
+        }),
+        StringComparisonOp::GtEq => Some(IdLowerBound {
+            id,
+            inclusive: true,
+        }),
+        _ => None,
+    }
 }
 
 /// Which rows of the two Scheduled segments a listing keeps, decided per
@@ -769,12 +816,22 @@ impl std::fmt::Display for JobsScanStrategy {
             JobsScanStrategy::ExactId { tenant, id } => {
                 write!(f, "ExactId(tenant={:?}, id={:?})", tenant, id)
             }
-            JobsScanStrategy::MetadataExact { tenant, key, value } => {
+            JobsScanStrategy::MetadataExact {
+                tenant,
+                key,
+                value,
+                id_lower,
+            } => {
                 write!(
                     f,
-                    "MetadataExact(tenant={:?}, key={:?}, value={:?})",
+                    "MetadataExact(tenant={:?}, key={:?}, value={:?}",
                     tenant, key, value
-                )
+                )?;
+                if let Some(bound) = id_lower {
+                    let op = if bound.inclusive { ">=" } else { ">" };
+                    write!(f, ", id{}{:?}", op, bound.id)?;
+                }
+                write!(f, ")")
             }
             JobsScanStrategy::MetadataPrefix {
                 tenant,
@@ -902,7 +959,21 @@ fn classify_filter_pushdown(
                 tenant: Some(_),
                 key,
                 value,
+                ..
             } if *key == k && *value == v => Exact,
+            _ => Inexact,
+        };
+    }
+    // An id lower bound is answered by where a tenant-scoped metadata scan
+    // starts, when it is the bound the strategy carries. Any other bound
+    // (looser, or under another strategy) is re-applied.
+    if let Some(bound) = parse_id_lower_bound(expr) {
+        return match strategy {
+            JobsScanStrategy::MetadataExact {
+                tenant: Some(_),
+                id_lower: Some(carried),
+                ..
+            } if *carried == bound => Exact,
             _ => Inexact,
         };
     }
@@ -1025,6 +1096,7 @@ pub fn parse_jobs_scan_strategy_with(filters: &[Expr], listing_index: bool) -> J
     let mut metadata_prefix_filter: Option<(String, String)> = None;
     let mut priority_pin: Option<i64> = None;
     let mut attempt_pin: Option<AttemptPin> = None;
+    let mut id_lower: Option<IdLowerBound> = None;
 
     for f in filters {
         if let Some(value) = parse_priority_pin(f) {
@@ -1038,6 +1110,11 @@ pub fn parse_jobs_scan_strategy_with(filters: &[Expr], listing_index: bool) -> J
                 "id" => id_filter = Some(val),
                 _ => {}
             }
+        } else if let Some(bound) = parse_id_lower_bound(f) {
+            id_lower = Some(match id_lower {
+                Some(current) => current.tighten(bound),
+                None => bound,
+            });
         } else if let Some(statuses) = parse_multi_status_predicate(f) {
             multi_status_filter = Some(statuses);
         } else if let Some(statuses) = parse_or_of_and_status_pins(f) {
@@ -1063,6 +1140,7 @@ pub fn parse_jobs_scan_strategy_with(filters: &[Expr], listing_index: bool) -> J
             tenant: tenant_filter,
             key,
             value,
+            id_lower,
         }
     } else if let Some((key, prefix)) = metadata_prefix_filter {
         JobsScanStrategy::MetadataPrefix {
@@ -1687,6 +1765,7 @@ impl Scan for JobsScanner {
     ) -> ScanDecision {
         let jobs = self.resolve_jobs(projection, filters, limit);
         let path = jobs.path;
+        let metadata_exact = matches!(jobs.strategy, JobsScanStrategy::MetadataExact { .. });
         let decision = ScanDecision::new(jobs);
         match path {
             // The index range is walked in key order, which is exactly
@@ -1703,6 +1782,15 @@ impl Scan for JobsScanner {
                         descending: false,
                     },
                 ]),
+            // An exact-value metadata range holds one value's entries, which
+            // sort by job id, and the path emits them in key order. A prefix
+            // range spans several values, so its ids are not ordered.
+            JobsScanPath::MetadataIndex if metadata_exact => {
+                decision.ordered_with_fetch(vec![OrderingColumn {
+                    name: "id".to_string(),
+                    descending: false,
+                }])
+            }
             _ => decision,
         }
     }
@@ -3321,14 +3409,29 @@ fn single_pairs_scan_plan(strategy: &JobsScanStrategy, now_ms: i64) -> DfResult<
             tenant: Some(t),
             key,
             value,
+            id_lower,
         } => {
-            let start = keys::idx_metadata_prefix(t, key, value);
-            let end = keys::end_bound(&start);
+            let prefix = keys::idx_metadata_prefix(t, key, value);
+            let end = keys::end_bound(&prefix);
+            // Entries of one value sort by job id, and the key encoding
+            // preserves string order, so the bound's own key is where the
+            // entries with `id >= bound` begin. An exclusive bound skips the
+            // one entry equal to it.
+            let start = match id_lower {
+                Some(bound) => keys::idx_metadata_key(t, key, value, &bound.id),
+                None => prefix,
+            };
+            let skip = id_lower
+                .as_ref()
+                .filter(|bound| !bound.inclusive)
+                .map(|bound| bound.id.clone());
             let tenant = t.clone();
             let f: PairExtractor = Box::new(move |k: &[u8]| {
                 ControlFlow::Continue(
                     keys::parse_metadata_index_key(k)
-                        .filter(|p| !p.job_id.is_empty())
+                        .filter(|p| {
+                            !p.job_id.is_empty() && skip.as_deref() != Some(p.job_id.as_str())
+                        })
                         .map(|p| (tenant.clone(), p.job_id)),
                 )
             });

@@ -2889,6 +2889,7 @@ async fn strategy_metadata_equality() {
             tenant: Some("-".to_string()),
             key: "env".to_string(),
             value: "prod".to_string(),
+            id_lower: None,
         }
     );
 }
@@ -3429,6 +3430,7 @@ async fn classify_metadata_with_multi_status_keeps_status_inexact() {
             tenant: Some("-".to_string()),
             key: "queue".to_string(),
             value: "q1".to_string(),
+            id_lower: None,
         }
     );
     let classes = classifications_for(&sql, query).await;
@@ -4310,6 +4312,7 @@ async fn explain_bench_metadata_and_status() {
             tenant: Some("-".to_string()),
             key: "region".to_string(),
             value: "us-east-1".to_string(),
+            id_lower: None,
         }
     );
 }
@@ -4408,6 +4411,7 @@ async fn explain_bench_metadata_count() {
             tenant: Some("-".to_string()),
             key: "region".to_string(),
             value: "us-east-1".to_string(),
+            id_lower: None,
         }
     );
 }
