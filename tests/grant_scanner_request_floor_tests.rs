@@ -53,12 +53,23 @@ macro_rules! both_orders {
     };
 }
 
-/// A scanner config for tests that count what a pass reads: the floor is
-/// never dropped for a rebuild, so no pass reads from the prefix on a timer.
+/// A scanner config for tests that count what a pass reads and run every
+/// pass themselves.
+///
+/// The floor is never dropped for a rebuild, so no pass reads from the
+/// prefix on a timer.
+///
+/// A queue's requester count is read from the database on every call. A job
+/// that reaches a queue with a free slot leaves the slot to the scanner when
+/// the count says jobs are waiting, and a count served from memory can still
+/// say so after the last waiter was granted. The background scanner would
+/// grant the job on the nudge that follows; with the scanner stopped the job
+/// waits for a pass no test runs.
 fn config(priority_ordered_requests: bool) -> GrantScannerConfig {
     GrantScannerConfig {
         priority_ordered_requests,
         request_floor_rebuild_interval_ms: u64::MAX,
+        requester_count_reuse_factor: 0,
         ..GrantScannerConfig::default()
     }
 }
