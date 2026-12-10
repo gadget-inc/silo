@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::codec::encode_task;
+use crate::codec::encode_task_for_job;
 use crate::instrumented_db::{InstrumentedDb, InstrumentedDbIterator, InstrumentedDbTransaction};
 use crate::job::JobStatus;
 use crate::job_store_shard::JobStoreShardError;
@@ -275,6 +275,9 @@ pub fn now_epoch_ms() -> i64 {
 /// ack-tombstone of a just-deleted predecessor without perturbing ordering. See
 /// [`crate::keys::task_key`]. Returns the key the task was written at, for
 /// the caller to report to the task broker.
+///
+/// `job_enqueue_time_ms` is the enqueue time of the task's job, recorded on
+/// the row so whoever reads the task can locate the job's drain rows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn put_task<W: WriteBatcher>(
     writer: &mut W,
@@ -285,8 +288,9 @@ pub(crate) fn put_task<W: WriteBatcher>(
     attempt: u32,
     epoch_ms: i64,
     task: &Task,
+    job_enqueue_time_ms: Option<i64>,
 ) -> Result<Vec<u8>, JobStoreShardError> {
-    let task_value = encode_task(task);
+    let task_value = encode_task_for_job(task, job_enqueue_time_ms);
     let key = task_key(task_group, time_ms, priority, job_id, attempt, epoch_ms);
     writer.put(&key, &task_value)?;
     Ok(key)

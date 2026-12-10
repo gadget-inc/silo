@@ -96,6 +96,7 @@ impl LimitChainResumer for ShardChainResumer {
                     scheduled_at_ms: params.start_at_ms,
                     task_key_epoch_ms,
                     now_ms,
+                    job_enqueue_time_ms: params.job_enqueue_time_ms,
                     held_queues: params.held_queues.clone(),
                     task_group: &params.task_group,
                     skip_try_reserve: false,
@@ -181,6 +182,7 @@ async fn retarget_if_concrete_task(
             &params.job_id,
             params.attempt_number,
             task_key_start_ms,
+            params.job_enqueue_time_ms,
         )
         .await?;
     Ok(())

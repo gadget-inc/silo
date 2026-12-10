@@ -870,3 +870,80 @@ fn test_refresh_index_row_zero_not_before_is_distinct_from_absent() {
     let absent = decode_task_validated(encode_refresh_index_row(&task, None)).unwrap();
     assert_eq!(absent.not_before_ms(), None);
 }
+
+fn run_attempt_task() -> Task {
+    Task::RunAttempt {
+        id: "task-1".to_string(),
+        tenant: "-".to_string(),
+        job_id: "job-1".to_string(),
+        attempt_number: 1,
+        relative_attempt_number: 1,
+        held_queues: vec!["q".to_string()],
+        task_group: "default".to_string(),
+    }
+}
+
+#[silo::test]
+fn task_row_records_its_jobs_enqueue_time_only_when_given_one() {
+    use silo::codec::encode_task_for_job;
+    let task = run_attempt_task();
+
+    let plain = decode_task_validated(encode_task(&task)).unwrap();
+    assert_eq!(plain.job_enqueue_time_ms(), None);
+
+    for enqueue_time_ms in [i64::MIN, -1, 0, 1_700_000_000_000] {
+        let encoded = encode_task_for_job(&task, Some(enqueue_time_ms));
+        let decoded = decode_task_validated(encoded).unwrap();
+        assert_eq!(decoded.job_enqueue_time_ms(), Some(enqueue_time_ms));
+        // The task itself reads the same with or without it.
+        assert_eq!(
+            format!("{:?}", decoded.to_task().unwrap()),
+            format!("{:?}", plain.to_task().unwrap())
+        );
+    }
+}
+
+#[silo::test]
+fn lease_records_its_jobs_enqueue_time_only_when_given_one() {
+    use silo::codec::encode_lease_for_job;
+    let lease = LeaseRecord {
+        worker_id: "worker-1".to_string(),
+        task: run_attempt_task(),
+        expiry_ms: 12345,
+        started_at_ms: 10000,
+    };
+    let plain = decode_lease(encode_lease(&lease)).unwrap();
+    assert_eq!(plain.job_enqueue_time_ms(), None);
+
+    let decoded = decode_lease(encode_lease_for_job(&lease, Some(42))).unwrap();
+    assert_eq!(decoded.job_enqueue_time_ms(), Some(42));
+    assert_eq!(decoded.worker_id(), plain.worker_id());
+    assert_eq!(decoded.job_id(), plain.job_id());
+    assert_eq!(decoded.started_at_ms(), plain.started_at_ms());
+}
+
+#[silo::test]
+fn concurrency_request_records_its_jobs_enqueue_time_only_when_given_one() {
+    use silo::codec::encode_concurrency_action_for_job;
+    let action = ConcurrencyAction::EnqueueTask {
+        start_time_ms: 1_000,
+        priority: 10,
+        job_id: "job-1".to_string(),
+        attempt_number: 1,
+        relative_attempt_number: 1,
+        task_group: "default".to_string(),
+        limit_index: 0,
+        held_queues: vec![],
+        task_id: "task-1".to_string(),
+        limits: vec![],
+    };
+    let plain = decode_concurrency_action(encode_concurrency_action(&action)).unwrap();
+    assert_eq!(plain.fb().job_enqueue_time_ms(), None);
+
+    let decoded =
+        decode_concurrency_action(encode_concurrency_action_for_job(&action, Some(-7))).unwrap();
+    assert_eq!(decoded.fb().job_enqueue_time_ms(), Some(-7));
+    let et = decoded.fb().variant_as_enqueue_task().unwrap();
+    assert_eq!(et.job_id(), Some("job-1"));
+    assert_eq!(et.start_time_ms(), 1_000);
+}

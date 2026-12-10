@@ -281,6 +281,7 @@ async fn open_shard(
             lease_reaper_full_scan_interval_ms:
                 silo::settings::DEFAULT_LEASE_REAPER_FULL_SCAN_INTERVAL_MS,
             enqueue_time_index_backfill: Default::default(),
+            drain_rows: Default::default(),
             grant_scanner: silo::concurrency::GrantScannerConfig::default(),
             concurrency_reconcile_scan_slice:
                 silo::settings::DEFAULT_CONCURRENCY_RECONCILE_SCAN_SLICE,

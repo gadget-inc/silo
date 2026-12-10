@@ -5,8 +5,11 @@ use std::collections::HashSet;
 use slatedb::WriteBatch;
 use slatedb::config::WriteOptions;
 
-use crate::codec::{DecodedTask, decode_task, encode_attempt, encode_holder, encode_lease};
+use crate::codec::{
+    DecodedTask, decode_task, encode_attempt, encode_holder, encode_lease, encode_lease_for_job,
+};
 use crate::concurrency::ConcurrencyManager;
+use crate::drain_rows::drain_row_time;
 use crate::dst_events::{self, DstEvent};
 use crate::fb::silo::fb;
 use crate::job::{JobStatus, JobStatusKind, JobView, Limit};
@@ -20,8 +23,7 @@ use crate::job_store_shard::{
     DequeueResult, JobStoreShard, JobStoreShardError, LimitTaskParams, ScheduledRefreshes,
 };
 use crate::keys::{
-    ParsedTaskKey, attempt_key, concurrency_holder_key, job_info_key, job_status_key,
-    leased_task_key, parse_task_key,
+    ParsedTaskKey, attempt_key, concurrency_holder_key, leased_task_key, parse_task_key,
 };
 use crate::shard_range::ShardRange;
 use crate::task::{
@@ -604,7 +606,10 @@ impl JobStoreShard {
             expiry_ms,
             started_at_ms: now_ms,
         };
-        let leased_value = encode_lease(&record);
+        // The lease records the job's enqueue time so the attempt's
+        // completion can read the job's drain rows.
+        let leased_value =
+            encode_lease_for_job(&record, job_metric_info.map(JobView::enqueue_time_ms));
         self.leases.expect_written(task_id, expiry_ms);
         batch.put(&lease_key, &leased_value);
 
@@ -755,7 +760,16 @@ impl JobStoreShard {
                     .push((tenant.clone(), q.clone(), task_id.clone()));
             }
         };
-        let status = match self.db.get(&job_status_key(&tenant, &job_id)).await? {
+        let recorded_enqueue_time_ms = decoded.job_enqueue_time_ms();
+        let status_raw = self
+            .read_chain_status(
+                &tenant,
+                &job_id,
+                drain_row_time(recorded_enqueue_time_ms, attempt_number, rt.start_time_ms()),
+                |status| !status.is_terminal() && status.current_attempt == Some(attempt_number),
+            )
+            .await?;
+        let status = match status_raw {
             Some(raw) => match decode_job_status_owned(&raw) {
                 Ok(status)
                     if matches!(
@@ -779,6 +793,10 @@ impl JobStoreShard {
                 return Ok(());
             }
         };
+
+        // The status record knows the job's enqueue time even when the
+        // ticket does not, so the rows written below record it.
+        let job_enqueue_time_ms = status.enqueue_time_ms.or(recorded_enqueue_time_ms);
 
         // A ticket is only current for the attempt the job status schedules.
         // A ticket for another attempt is a remnant of an earlier chain (its
@@ -901,6 +919,7 @@ impl JobStoreShard {
                 &stored_held_queues,
                 &task_id,
                 &limits,
+                job_enqueue_time_ms,
             )?;
             state.scheduled_refreshes.track_request_write(request_write);
             // The ticket just became a waiter on this queue. Its request row
@@ -1004,6 +1023,7 @@ impl JobStoreShard {
                     scheduled_at_ms: parent_start_time_ms,
                     task_key_epoch_ms,
                     now_ms,
+                    job_enqueue_time_ms,
                     held_queues: new_held,
                     task_group: &req_task_group,
                     skip_try_reserve: false,
@@ -1027,6 +1047,7 @@ impl JobStoreShard {
                     &job_id,
                     attempt_number,
                     written.start_time_ms,
+                    job_enqueue_time_ms,
                 )
                 .await?
         {
@@ -1112,7 +1133,20 @@ impl JobStoreShard {
                     .push((tenant.to_string(), queue, check_task_id.to_string()));
             }
         };
-        let status = match self.db.get(&job_status_key(tenant, job_id)).await? {
+        let recorded_enqueue_time_ms = decoded.job_enqueue_time_ms();
+        let status_raw = self
+            .read_chain_status(
+                tenant,
+                job_id,
+                drain_row_time(
+                    recorded_enqueue_time_ms,
+                    attempt_number,
+                    parent_start_time_ms,
+                ),
+                |status| !status.is_terminal() && status.current_attempt == Some(attempt_number),
+            )
+            .await?;
+        let status = match status_raw {
             Some(raw) => match decode_job_status_owned(&raw) {
                 Ok(status)
                     if matches!(
@@ -1134,6 +1168,10 @@ impl JobStoreShard {
                 return Ok(());
             }
         };
+
+        // The status record knows the job's enqueue time even when the task
+        // row does not, so the reads and rows below use it.
+        let job_enqueue_time_ms = status.enqueue_time_ms.or(recorded_enqueue_time_ms);
 
         // A CheckRateLimit is only current for the attempt the job status
         // schedules; one for another attempt is a remnant of an earlier chain.
@@ -1177,8 +1215,9 @@ impl JobStoreShard {
         }
 
         // Load job info to get the full limits list
-        let job_key = job_info_key(tenant, job_id);
-        let maybe_job = self.db.get(&job_key).await?;
+        let maybe_job = self
+            .read_job_info(tenant, job_id, job_enqueue_time_ms)
+            .await?;
         let job_view = match maybe_job {
             Some(bytes) => match JobView::new(bytes) {
                 Ok(v) => v,
@@ -1223,6 +1262,7 @@ impl JobStoreShard {
                             scheduled_at_ms: parent_start_time_ms,
                             task_key_epoch_ms,
                             now_ms,
+                            job_enqueue_time_ms,
                             held_queues: held_queues.clone(),
                             task_group: check_task_group,
                             skip_try_reserve: false,
@@ -1251,6 +1291,7 @@ impl JobStoreShard {
                             job_id,
                             attempt_number,
                             task_key_start_ms,
+                            job_enqueue_time_ms,
                         )
                         .await?
                 {
@@ -1307,6 +1348,7 @@ impl JobStoreShard {
                     retry_backoff,
                     parent_epoch_ms,
                     check_task_group,
+                    job_enqueue_time_ms,
                 )?;
                 state.note_followup_task(retry_key);
                 // Point the job status at the retry row's start time so
@@ -1319,6 +1361,7 @@ impl JobStoreShard {
                         job_id,
                         attempt_number,
                         retry_backoff,
+                        job_enqueue_time_ms,
                     )
                     .await?
                 {
@@ -1344,6 +1387,7 @@ impl JobStoreShard {
                     retry_backoff,
                     parent_epoch_ms,
                     check_task_group,
+                    job_enqueue_time_ms,
                 )?;
                 state.note_followup_task(retry_key);
                 if let Some(transition) = self
@@ -1353,6 +1397,7 @@ impl JobStoreShard {
                         job_id,
                         attempt_number,
                         retry_backoff,
+                        job_enqueue_time_ms,
                     )
                     .await?
                 {
@@ -1435,8 +1480,13 @@ impl JobStoreShard {
         let relative_attempt_number = ra.relative_attempt_number();
 
         // [SILO-DEQ-2] Look up job info; if missing, delete the task and skip
-        let job_key = job_info_key(tenant, job_id);
-        let maybe_job = self.db.get(&job_key).await?;
+        let drain_time_ms = match (decoded.job_enqueue_time_ms(), parse_task_key(task_key)) {
+            (None, Some(parsed)) => {
+                drain_row_time(None, attempt_number, parsed.start_time_ms as i64)
+            }
+            (recorded, _) => recorded,
+        };
+        let maybe_job = self.read_job_info(tenant, job_id, drain_time_ms).await?;
         let Some(job_bytes) = maybe_job else {
             // Job missing — drop the task and release any concurrency holders
             // it acquired at enqueue time. Without this, a stranded holder

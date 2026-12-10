@@ -7,6 +7,7 @@ pub mod codec;
 pub mod compaction_schedule;
 pub mod concurrency;
 pub mod coordination;
+pub mod drain_rows;
 pub mod dst_events;
 pub mod factory;
 pub mod grpc_trace;

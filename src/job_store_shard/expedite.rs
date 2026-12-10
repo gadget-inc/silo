@@ -5,7 +5,7 @@
 
 use slatedb::IsolationLevel;
 
-use crate::codec::{decode_task, decode_task_validated, encode_task};
+use crate::codec::{decode_task, decode_task_validated, encode_task_for_job};
 use crate::fb::silo::fb;
 use crate::job::JobStatusKind;
 use crate::job_store_shard::helpers::{
@@ -182,7 +182,10 @@ impl JobStoreShard {
             // status: the grant scanner skips a request that starts after
             // now, and cancel and reimport look for it at the status's time.
             *start_time_ms = now_ms;
-            txn.put(&new_task_key, encode_task(&task))?;
+            txn.put(
+                &new_task_key,
+                encode_task_for_job(&task, decoded.job_enqueue_time_ms()),
+            )?;
         } else {
             // No other task stores a start time: only the key changes.
             txn.put(&new_task_key, decoded.as_bytes())?;

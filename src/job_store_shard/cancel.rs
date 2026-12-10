@@ -327,6 +327,7 @@ impl JobStoreShard {
                     id,
                     ts,
                     status.highest_attempt(),
+                    None,
                 )
                 .await;
             try_after_status!(expire_result);

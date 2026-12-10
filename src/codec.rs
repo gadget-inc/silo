@@ -395,6 +395,7 @@ pub fn encode_refresh_index_row(task: &Task, not_before_ms: Option<i64>) -> Vec<
         &fb::TaskArgs {
             variant_type: fb::TaskVariant::RefreshFloatingLimit,
             variant: Some(rfl.as_union_value()),
+            job_enqueue_time_ms: None,
         },
     );
     builder.finish(root, None);
@@ -407,6 +408,13 @@ pub fn encode_refresh_index_row(task: &Task, not_before_ms: Option<i64>) -> Vec<
 
 #[inline]
 pub fn encode_task(task: &Task) -> Vec<u8> {
+    encode_task_for_job(task, None)
+}
+
+/// Encode a task row that also records its job's enqueue time, which
+/// locates the job's drain rows (see [`crate::keys::drain_status_key`]).
+#[inline]
+pub fn encode_task_for_job(task: &Task, job_enqueue_time_ms: Option<i64>) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::with_capacity(256);
     let (vtype, voff) = build_task_union(&mut builder, task);
     let root = fb::Task::create(
@@ -414,6 +422,7 @@ pub fn encode_task(task: &Task) -> Vec<u8> {
         &fb::TaskArgs {
             variant_type: vtype,
             variant: Some(voff),
+            job_enqueue_time_ms,
         },
     );
     builder.finish(root, None);
@@ -422,6 +431,13 @@ pub fn encode_task(task: &Task) -> Vec<u8> {
 
 #[inline]
 pub fn encode_lease(record: &LeaseRecord) -> Vec<u8> {
+    encode_lease_for_job(record, None)
+}
+
+/// Encode a lease record that also records its job's enqueue time, which
+/// locates the job's drain rows (see [`crate::keys::drain_status_key`]).
+#[inline]
+pub fn encode_lease_for_job(record: &LeaseRecord, job_enqueue_time_ms: Option<i64>) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::with_capacity(256);
     let worker_id = builder.create_string(&record.worker_id);
     let (vtype, voff) = build_task_union(&mut builder, &record.task);
@@ -433,6 +449,7 @@ pub fn encode_lease(record: &LeaseRecord) -> Vec<u8> {
             task: Some(voff),
             expiry_ms: record.expiry_ms,
             started_at_ms: record.started_at_ms,
+            job_enqueue_time_ms,
         },
     );
     builder.finish(root, None);
@@ -590,6 +607,16 @@ pub fn encode_holder(holder: &HolderRecord) -> Vec<u8> {
 
 #[inline]
 pub fn encode_concurrency_action(action: &ConcurrencyAction) -> Vec<u8> {
+    encode_concurrency_action_for_job(action, None)
+}
+
+/// Encode a concurrency request that also records its job's enqueue time,
+/// which locates the job's drain rows (see [`crate::keys::drain_status_key`]).
+#[inline]
+pub fn encode_concurrency_action_for_job(
+    action: &ConcurrencyAction,
+    job_enqueue_time_ms: Option<i64>,
+) -> Vec<u8> {
     let mut builder = FlatBufferBuilder::with_capacity(128);
     match action {
         ConcurrencyAction::EnqueueTask {
@@ -634,6 +661,7 @@ pub fn encode_concurrency_action(action: &ConcurrencyAction) -> Vec<u8> {
                 &fb::ConcurrencyActionArgs {
                     variant_type: fb::ConcurrencyActionVariant::EnqueueTask,
                     variant: Some(et.as_union_value()),
+                    job_enqueue_time_ms,
                 },
             );
             builder.finish(root, None);
@@ -902,6 +930,11 @@ impl DecodedTask {
         self.fb().variant_type()
     }
 
+    /// The enqueue time of the task's job, when the row records it.
+    pub fn job_enqueue_time_ms(&self) -> Option<i64> {
+        self.fb().job_enqueue_time_ms()
+    }
+
     pub fn tenant(&self) -> &str {
         task_str_field!(self, tenant,
             RunAttempt => variant_as_run_attempt,
@@ -1009,6 +1042,11 @@ impl DecodedLease {
 
     pub fn started_at_ms(&self) -> i64 {
         self.fb().started_at_ms()
+    }
+
+    /// The enqueue time of the leased task's job, when the record has it.
+    pub fn job_enqueue_time_ms(&self) -> Option<i64> {
+        self.fb().job_enqueue_time_ms()
     }
 
     pub fn tenant(&self) -> &str {

@@ -9,6 +9,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use crate::codec::{decode_attempt, decode_task, encode_attempt, encode_job_info};
+use crate::drain_rows::DrainRowWrites;
 use crate::dst_events::{self, DstEvent};
 use crate::fb::silo::fb;
 use crate::job::{JobInfo, JobStatus, JobStatusKind, JobView, Limit};
@@ -21,8 +22,9 @@ use crate::job_store_shard::{
     JobStoreShard, JobStoreShardError, LimitTaskParams, ScheduledRefreshes,
 };
 use crate::keys::{
-    MetadataIndexValue, attempt_key, attempt_prefix, concurrency_holder_key, end_bound,
-    idx_enqueue_time_key, idx_metadata_key, job_cancelled_key, job_info_key, job_status_key,
+    MetadataIndexValue, attempt_key, attempt_prefix, concurrency_holder_key, drain_info_key,
+    end_bound, idx_enqueue_time_key, idx_metadata_key, job_cancelled_key, job_info_key,
+    job_status_key,
 };
 use crate::retry::{RetryPolicy, retries_exhausted};
 use crate::task::Task;
@@ -210,7 +212,15 @@ impl JobStoreShard {
             task_group: params.task_group.clone(),
         };
         let job_value = encode_job_info(&job);
+        let drain_writes = self.concurrency.drain_rows().writes();
         put_with_optional_expire(&txn, &info_key, &job_value, terminal_expire_ts)?;
+        // A job imported live has drain rows; one imported terminal has none.
+        if !is_terminal && drain_writes == DrainRowWrites::Maintain {
+            txn.put(
+                drain_info_key(tenant, effective_enqueue_time_ms, job_id),
+                &job_value,
+            )?;
+        }
         put_with_optional_expire(
             &txn,
             idx_enqueue_time_key(tenant, effective_enqueue_time_ms, job_id),
@@ -267,6 +277,7 @@ impl JobStoreShard {
             job_id,
             job_status,
             terminal_expire_ts,
+            drain_writes,
         )?;
 
         // [SILO-IMP-5] Terminal status set by determine_import_status (Succeeded/Failed/Cancelled)
@@ -302,6 +313,7 @@ impl JobStoreShard {
                         scheduled_at_ms: effective_start_at_ms,
                         task_key_epoch_ms: now_ms,
                         now_ms,
+                        job_enqueue_time_ms: Some(effective_enqueue_time_ms),
                         held_queues: Vec::new(),
                         task_group: &params.task_group,
                         skip_try_reserve: false,
@@ -554,7 +566,7 @@ impl JobStoreShard {
         // would clobber the new one. Existing attempts are counted, not
         // numbered, on this path, so the helper scans for them.
         if let Some(ts) = terminal_expire_ts {
-            self.expire_terminal_job_records(&mut TxnWriter(&txn), tenant, job_id, ts, None)
+            self.expire_terminal_job_records(&mut TxnWriter(&txn), tenant, job_id, ts, None, None)
                 .await?;
         }
 
@@ -610,6 +622,15 @@ impl JobStoreShard {
         let updated_job_value = encode_job_info(&updated_job);
         let info_key = job_info_key(tenant, job_id);
         put_with_optional_expire(&txn, &info_key, &updated_job_value, terminal_expire_ts)?;
+        // A reimport that leaves the job live rewrites its drain info row
+        // with the same bytes. One that leaves it terminal deletes the
+        // job's drain rows with the status write below.
+        if !is_terminal && self.concurrency.drain_rows().writes() == DrainRowWrites::Maintain {
+            txn.put(
+                drain_info_key(tenant, updated_job.enqueue_time_ms, job_id),
+                &updated_job_value,
+            )?;
+        }
         // The entry's TTL must always match JOB_INFO's: a reimport landing in
         // a non-terminal status clears it, a terminal one sets it.
         put_with_optional_expire(
@@ -792,6 +813,7 @@ impl JobStoreShard {
                         scheduled_at_ms: effective_start_at_ms,
                         task_key_epoch_ms: now_ms,
                         now_ms,
+                        job_enqueue_time_ms: Some(existing_job.enqueue_time_ms()),
                         held_queues: Vec::new(),
                         task_group: &task_group,
                         skip_try_reserve: false,

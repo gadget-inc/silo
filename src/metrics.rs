@@ -317,6 +317,7 @@ pub struct Metrics {
     /// Grant-scanner candidates skipped because their request row was gone
     /// by the time the scanner re-read it.
     concurrency_grant_vanished_requests: CounterVec,
+    drain_row_reads: CounterVec,
     concurrency_request_floor_lag_ms: HistogramVec,
     concurrency_request_noted_reads: CounterVec,
     concurrency_request_noted_keys: GaugeVec,
@@ -1018,6 +1019,19 @@ impl Metrics {
     pub fn record_concurrency_grant_next_hop_skip(&self, shard: &str) {
         self.concurrency_grant_next_hop_skips
             .with_label_values(&[shard])
+            .inc();
+    }
+
+    /// Record a read on the drain path that tried a job's drain row, and
+    /// whether the drain row or the row under the job id answered it.
+    pub fn record_drain_row_read(
+        &self,
+        shard: &str,
+        row: crate::drain_rows::DrainRow,
+        source: crate::drain_rows::DrainReadSource,
+    ) {
+        self.drain_row_reads
+            .with_label_values(&[shard, row.as_str(), source.as_str()])
             .inc();
     }
 
@@ -2364,6 +2378,17 @@ pub fn init() -> anyhow::Result<Metrics> {
         )?,
     );
 
+    let drain_row_reads = register(
+        &registry,
+        CounterVec::new(
+            Opts::new(
+                "silo_drain_row_reads_total",
+                "Reads by the grant scanner, dequeue and attempt completion that tried a job's drain row, by which row (status or info) and by what answered (the drain row, or the row under the job id after the drain row was missing or declined)",
+            ),
+            &["shard", "row", "source"],
+        )?,
+    );
+
     let concurrency_request_floor_lag_ms = register(
         &registry,
         HistogramVec::new(
@@ -2623,6 +2648,7 @@ pub fn init() -> anyhow::Result<Metrics> {
         concurrency_pending_grants,
         concurrency_grant_next_hop_skips,
         concurrency_grant_vanished_requests,
+        drain_row_reads,
         concurrency_request_floor_lag_ms,
         concurrency_request_noted_reads,
         concurrency_request_noted_keys,

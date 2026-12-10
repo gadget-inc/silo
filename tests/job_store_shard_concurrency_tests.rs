@@ -4869,6 +4869,7 @@ fn encode_legacy_enqueue_task_value(
         &silo::fb::silo::fb::ConcurrencyActionArgs {
             variant_type: silo::fb::silo::fb::ConcurrencyActionVariant::EnqueueTask,
             variant: Some(et.as_union_value()),
+            job_enqueue_time_ms: None,
         },
     );
     builder.finish(root, None);

@@ -8,8 +8,9 @@ use uuid::Uuid;
 
 use crate::codec::{
     decode_floating_limit_state, decode_lease, encode_attempt, encode_floating_limit_state,
-    encode_lease,
+    encode_lease_for_job,
 };
+use crate::drain_rows::{DrainRow, DrainRowWrites};
 use crate::dst_events::{self, DstEvent};
 use crate::job::{FloatingLimitState, JobStatus, JobView};
 use crate::job_attempt::{AttemptOutcome, AttemptStatus, JobAttempt};
@@ -21,9 +22,9 @@ use crate::job_store_shard::{
 };
 use crate::keys::{
     MetadataIndexValue, ParsedConcurrencyHolderKey, attempt_key, concurrency_holder_key,
-    concurrency_holders_tenant_prefix, end_bound, floating_limit_state_key, idx_enqueue_time_key,
-    idx_metadata_key, job_cancelled_key, job_info_key, leased_task_key, parse_attempt_key,
-    parse_concurrency_holder_key, parse_lease_key,
+    concurrency_holders_tenant_prefix, drain_info_key, end_bound, floating_limit_state_key,
+    idx_enqueue_time_key, idx_metadata_key, job_cancelled_key, job_info_key, leased_task_key,
+    parse_attempt_key, parse_concurrency_holder_key, parse_lease_key,
 };
 use crate::lease_index::{FullScanSchedule, ScannedLease};
 use crate::task::{DEFAULT_LEASE_MS, HeartbeatResult};
@@ -114,7 +115,7 @@ impl JobStoreShard {
             expiry_ms: new_expiry_ms,
             started_at_ms: decoded.started_at_ms(),
         };
-        let value = encode_lease(&record);
+        let value = encode_lease_for_job(&record, decoded.job_enqueue_time_ms());
 
         let mut batch = WriteBatch::new();
         batch.put(&key, &value);
@@ -163,6 +164,8 @@ impl JobStoreShard {
         let held_queues_local = decoded.held_queues(); // Only allocation needed
         let task_group = decoded.task_group().to_string();
         let lease_expiry_ms = decoded.expiry_ms();
+        // Where the job's drain rows are, when the lease recorded it.
+        let job_enqueue_time_ms = decoded.job_enqueue_time_ms();
 
         // Decrement active lease counter
         if let Some(ref m) = self.metrics {
@@ -246,6 +249,7 @@ impl JobStoreShard {
                         job_status,
                         terminal_expire_ts,
                         None,
+                        job_enqueue_time_ms,
                     )
                     .await?;
                 terminal_attempt_bound = written.highest_attempt;
@@ -277,6 +281,7 @@ impl JobStoreShard {
                         job_status,
                         terminal_expire_ts,
                         None,
+                        job_enqueue_time_ms,
                     )
                     .await?;
                 terminal_attempt_bound = written.highest_attempt;
@@ -300,8 +305,9 @@ impl JobStoreShard {
                 let mut scheduled_followup: bool = false;
 
                 // Load job info to get priority and retry policy
-                let job_info_key = job_info_key(&tenant, &job_id);
-                let maybe_job = self.db.get(&job_info_key).await?;
+                let maybe_job = self
+                    .read_job_info(&tenant, &job_id, job_enqueue_time_ms)
+                    .await?;
                 if let Some(jbytes) = maybe_job {
                     let view = JobView::new(jbytes)?;
                     let priority = view.priority();
@@ -350,6 +356,7 @@ impl JobStoreShard {
                                     scheduled_at_ms: next_time,
                                     task_key_epoch_ms: now_ms,
                                     now_ms,
+                                    job_enqueue_time_ms: Some(view.enqueue_time_ms()),
                                     held_queues: Vec::new(),
                                     task_group,
                                     skip_try_reserve: true,
@@ -404,6 +411,7 @@ impl JobStoreShard {
                                 job_status,
                                 terminal_expire_ts,
                                 Some(&view),
+                                job_enqueue_time_ms,
                             )
                             .await?;
                         terminal_attempt_bound = written.highest_attempt;
@@ -463,6 +471,7 @@ impl JobStoreShard {
                     &job_id,
                     ts,
                     Some(highest_attempt_to_expire),
+                    job_enqueue_time_ms,
                 )
                 .await
         {
@@ -1110,6 +1119,11 @@ impl JobStoreShard {
     /// row **after** invoking this helper. `WriteBatch` is last-write-wins
     /// per key, and putting the new row earlier would be silently clobbered
     /// when the helper re-puts the old Running value with TTL.
+    ///
+    /// `job_enqueue_time_ms` is the job's enqueue time when the caller knows
+    /// it from the lease it is completing; with it the `JOB_INFO` bytes are
+    /// read from the job's drain row. Transactional callers pass `None`, so
+    /// the read they track is the row under the job id.
     pub(crate) async fn expire_terminal_job_records<W: WriteBatcher>(
         &self,
         writer: &mut W,
@@ -1117,9 +1131,20 @@ impl JobStoreShard {
         job_id: &str,
         expire_ts: i64,
         highest_attempt: Option<u32>,
+        job_enqueue_time_ms: Option<i64>,
     ) -> Result<(), JobStoreShardError> {
         let info_key = job_info_key(tenant, job_id);
-        if let Some(info_raw) = writer.get(&info_key).await? {
+        let info_raw = self
+            .get_drain_first(
+                writer,
+                DrainRow::Info,
+                self.concurrency
+                    .drain_rows()
+                    .info_key(tenant, job_id, job_enqueue_time_ms),
+                &info_key,
+            )
+            .await?;
+        if let Some(info_raw) = info_raw {
             let view = JobView::new(info_raw.clone())?;
             writer.put_with_expire(&info_key, info_raw, expire_ts)?;
             let metadata_value = MetadataIndexValue::new(view.enqueue_time_ms()).encode();
@@ -1172,6 +1197,13 @@ impl JobStoreShard {
             return Err(JobStoreShardError::JobNotFound(job_id.to_string()));
         };
         let view = JobView::new(info_raw.clone())?;
+        // The job is live again, so it has a drain info row again.
+        if self.concurrency.drain_rows().writes() == DrainRowWrites::Maintain {
+            writer.put(
+                drain_info_key(tenant, view.enqueue_time_ms(), job_id),
+                &info_raw,
+            )?;
+        }
         writer.put(&info_key, info_raw)?;
         let metadata_value = MetadataIndexValue::new(view.enqueue_time_ms()).encode();
         for (mk, mv) in &view.metadata() {

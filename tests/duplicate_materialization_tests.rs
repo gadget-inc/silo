@@ -481,6 +481,7 @@ async fn concurrent_chain_resumes_in_two_batches_keep_single_terminal_row() {
         held_queues: vec![QUEUE.to_string()],
         task_group: TASK_GROUP.to_string(),
         limits: limits.clone(),
+        job_enqueue_time_ms: None,
         now_ms: epoch_now,
         read_cache: None,
     };

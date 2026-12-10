@@ -15,6 +15,15 @@
 //!   is the control: the same rows and the same reads, with keys that sort in
 //!   the order the drain visits them.
 //!
+//! Three drain row states are measured for the `random` shape (see
+//! `silo::drain_rows`):
+//! - `off`: no drain rows; every read on the drain path is by job id.
+//! - `native`: the backlog was enqueued by an owner that writes drain rows.
+//! - `backfilled`: the backlog was enqueued by an owner that wrote no drain
+//!   rows and recorded no enqueue time on its request and task rows, then
+//!   swept and compacted. The sweep writes rows in job id order, so they are
+//!   spread across the runs it flushed until a compaction merges them.
+//!
 //! The caches are a small fraction of the dataset, as they are on a deep
 //! production shard, so a block read once is usually evicted before it is
 //! read again. Distinct object-store ranges read over the drain are counted
@@ -31,6 +40,7 @@
 //! - `BACKLOG_CONCURRENCY` (default 50)
 //! - `BACKLOG_ENQUEUE_SPACING_MS` (default 7)
 //! - `BACKLOG_ID_SHAPES` (default `random,ordered`)
+//! - `BACKLOG_DRAIN_ROWS` (default `off,native,backfilled`)
 //! - `BACKLOG_BLOCK_CACHE_BYTES` (default 1048576)
 //! - `BACKLOG_META_CACHE_BYTES` (default 2097152)
 //! - `BACKLOG_REBUILD=1` rebuilds a cached fixture.
@@ -42,6 +52,7 @@ use silo::gubernator::NullGubernatorClient;
 use silo::job::{ConcurrencyLimit, Limit};
 use silo::job_attempt::AttemptOutcome;
 use silo::job_store_shard::{JobStoreShard, OpenShardOptions};
+use silo::settings::DrainRowsConfig;
 use silo::shard_range::ShardRange;
 use slatedb::object_store::path::Path as ObjPath;
 use slatedb::object_store::{
@@ -253,6 +264,43 @@ impl ObjectStore for CountingStore {
 // Shard
 // ---------------------------------------------------------------------------
 
+/// How the measured shard came by its drain rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DrainRows {
+    Off,
+    Native,
+    Backfilled,
+}
+
+impl DrainRows {
+    fn parse(s: &str) -> Option<Self> {
+        match s.trim() {
+            "off" => Some(Self::Off),
+            "native" => Some(Self::Native),
+            "backfilled" => Some(Self::Backfilled),
+            _ => None,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Native => "native",
+            Self::Backfilled => "backfilled",
+        }
+    }
+
+    /// The setting the measured shard runs with.
+    fn config(self) -> DrainRowsConfig {
+        DrainRowsConfig {
+            read: self != Self::Off,
+            // The bench waits for the sweep, so it runs unpaced.
+            pause_ms: 0,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum Phase {
     /// Building the fixture: small memtables and SSTs, default caches.
@@ -264,7 +312,12 @@ enum Phase {
     },
 }
 
-async fn open_shard(dir: &str, store: Arc<dyn ObjectStore>, phase: Phase) -> Arc<JobStoreShard> {
+async fn open_shard(
+    dir: &str,
+    store: Arc<dyn ObjectStore>,
+    phase: Phase,
+    drain_rows: DrainRowsConfig,
+) -> Arc<JobStoreShard> {
     let mut settings = slatedb::config::Settings {
         flush_interval: Some(Duration::from_millis(2)),
         ..Default::default()
@@ -315,6 +368,7 @@ async fn open_shard(dir: &str, store: Arc<dyn ObjectStore>, phase: Phase) -> Arc
             lease_reaper_full_scan_interval_ms:
                 silo::settings::DEFAULT_LEASE_REAPER_FULL_SCAN_INTERVAL_MS,
             enqueue_time_index_backfill: Default::default(),
+            drain_rows,
             grant_scanner: silo::concurrency::GrantScannerConfig::default(),
             concurrency_reconcile_scan_slice:
                 silo::settings::DEFAULT_CONCURRENCY_RECONCILE_SCAN_SLICE,
@@ -350,24 +404,46 @@ struct Params {
 }
 
 impl Params {
-    fn fixture_stamp(&self) -> String {
+    fn fixture_stamp(&self, drain_rows: DrainRows) -> String {
         format!(
-            "jobs={} payload={} concurrency={} spacing={} sst={}",
-            self.jobs, self.payload_bytes, self.concurrency, self.spacing_ms, FIXTURE_MAX_SST_BYTES
+            "jobs={} payload={} concurrency={} spacing={} sst={} recipe={}",
+            self.jobs,
+            self.payload_bytes,
+            self.concurrency,
+            self.spacing_ms,
+            FIXTURE_MAX_SST_BYTES,
+            match drain_rows {
+                DrainRows::Off | DrainRows::Native => "enqueue",
+                DrainRows::Backfilled => "enqueue,strip-enqueue-times,sweep",
+            },
         )
     }
 }
 
-fn fixture_dir(shape: IdShape) -> String {
-    format!("{}-fixture", shape.name())
+fn fixture_dir(shape: IdShape, drain_rows: DrainRows) -> String {
+    format!("{}-fixture-{}", shape.name(), drain_rows.name())
 }
 
+/// Compactions the shard's compactor is running now.
+fn running_compactions(shard: &JobStoreShard) -> i64 {
+    shard
+        .slatedb_metrics_recorder()
+        .snapshot()
+        .by_name(slatedb::compactor::stats::RUNNING_COMPACTIONS)
+        .first()
+        .map(|metric| match &metric.value {
+            MetricValue::UpDownCounter(v) => *v,
+            MetricValue::Gauge(v) => *v,
+            _ => 0,
+        })
+        .unwrap_or(0)
+}
+
+/// Wait until the compactor is idle and the LSM shape has stopped changing.
 async fn wait_for_compaction(shard: &JobStoreShard, label: &str) {
-    // The compactor works in the background; the LSM shape is settled once
-    // it stops changing.
     let mut last = (usize::MAX, usize::MAX, u64::MAX);
     let mut stable_since = Instant::now();
-    let deadline = Instant::now() + Duration::from_secs(600);
+    let deadline = Instant::now() + Duration::from_secs(1200);
     loop {
         let lsm = shard.read_lsm_state().await.expect("read lsm state");
         let shape = (
@@ -375,7 +451,7 @@ async fn wait_for_compaction(shard: &JobStoreShard, label: &str) {
             lsm.sorted_runs.len(),
             lsm.total_sorted_run_size,
         );
-        if shape != last {
+        if shape != last || running_compactions(shard) > 0 {
             last = shape;
             stable_since = Instant::now();
         }
@@ -394,25 +470,181 @@ async fn wait_for_compaction(shard: &JobStoreShard, label: &str) {
     }
 }
 
-async fn build_fixture(root: &Path, shape: IdShape, params: &Params) {
-    let dir = fixture_dir(shape);
-    let path = root.join(&dir);
-    let stamp_path = root.join(format!("{}.stamp", dir));
-    let rebuild = std::env::var("BACKLOG_REBUILD").is_ok();
+/// Flush the memtable and compact the shard down: every sorted run below
+/// the newest is merged into the base run, as the periodic full compaction
+/// does in production.
+async fn settle_lsm(shard: &JobStoreShard) {
+    shard.db().flush().await.expect("flush fixture");
+    wait_for_compaction(shard, "after flush").await;
+    shard
+        .submit_full_compaction()
+        .await
+        .expect("submit full compaction");
+    wait_for_compaction(shard, "after full compaction").await;
+}
+
+/// Whether the fixture at `dir` was built with these parameters. Clears a
+/// stale one. `BACKLOG_REBUILD` rebuilds each fixture once per run.
+fn fixture_is_current(
+    root: &Path,
+    dir: &str,
+    drain_rows: DrainRows,
+    params: &Params,
+    built: &HashSet<String>,
+) -> bool {
+    let path = root.join(dir);
+    let stamp_path = root.join(format!("{dir}.stamp"));
+    let rebuild = std::env::var("BACKLOG_REBUILD").is_ok() && !built.contains(dir);
     if !rebuild
         && path.exists()
-        && std::fs::read_to_string(&stamp_path).ok().as_deref() == Some(&params.fixture_stamp())
+        && std::fs::read_to_string(&stamp_path).ok().as_deref()
+            == Some(&params.fixture_stamp(drain_rows))
     {
-        println!("fixture {}: reusing {}", shape.name(), path.display());
-        return;
+        println!("fixture {dir}: reusing {}", path.display());
+        return true;
     }
     let _ = std::fs::remove_dir_all(&path);
     let _ = std::fs::remove_file(&stamp_path);
+    false
+}
+
+fn stamp_fixture(
+    root: &Path,
+    dir: &str,
+    drain_rows: DrainRows,
+    params: &Params,
+    built: &mut HashSet<String>,
+) {
+    std::fs::write(
+        root.join(format!("{dir}.stamp")),
+        params.fixture_stamp(drain_rows),
+    )
+    .expect("write fixture stamp");
+    built.insert(dir.to_string());
+}
+
+/// Rewrite every concurrency request and task row without its job's enqueue
+/// time: the rows an owner that does not record it writes.
+async fn strip_recorded_enqueue_times(shard: &JobStoreShard) {
+    let db = shard.db();
+    let mut rewritten = Vec::new();
+    let requests = silo::keys::concurrency_requests_prefix();
+    let mut iter = db
+        .scan::<Vec<u8>, _>(requests.clone()..silo::keys::end_bound(&requests))
+        .await
+        .expect("scan requests");
+    while let Some(kv) = iter.next().await.expect("scan requests") {
+        let tenant = silo::keys::parse_concurrency_request_key(&kv.key)
+            .expect("request key")
+            .tenant;
+        let decoded = silo::codec::decode_concurrency_action(kv.value).expect("decode request");
+        let et = decoded
+            .fb()
+            .variant_as_enqueue_task()
+            .expect("enqueue task request");
+        let job_id = et.job_id().unwrap_or_default().to_string();
+        let info = db
+            .get(silo::keys::job_info_key(&tenant, &job_id))
+            .await
+            .expect("get job info")
+            .expect("job info exists");
+        let action = silo::task::ConcurrencyAction::EnqueueTask {
+            start_time_ms: et.start_time_ms(),
+            priority: et.priority(),
+            job_id,
+            attempt_number: et.attempt_number(),
+            relative_attempt_number: et.relative_attempt_number(),
+            task_group: et.task_group().unwrap_or_default().to_string(),
+            limit_index: et.limit_index(),
+            held_queues: et
+                .held_queues()
+                .map(|queues| queues.iter().map(str::to_string).collect())
+                .unwrap_or_default(),
+            task_id: et.task_id().unwrap_or_default().to_string(),
+            limits: silo::job::JobView::new(info)
+                .expect("decode job info")
+                .limits(),
+        };
+        rewritten.push((
+            kv.key.to_vec(),
+            silo::codec::encode_concurrency_action(&action),
+        ));
+    }
+    let tasks = silo::keys::tasks_prefix();
+    let mut iter = db
+        .scan::<Vec<u8>, _>(tasks.clone()..silo::keys::end_bound(&tasks))
+        .await
+        .expect("scan tasks");
+    while let Some(kv) = iter.next().await.expect("scan tasks") {
+        let task = silo::codec::decode_task_validated(kv.value)
+            .expect("decode task")
+            .to_task()
+            .expect("owned task");
+        rewritten.push((kv.key.to_vec(), silo::codec::encode_task(&task)));
+    }
+    for chunk in rewritten.chunks(1000) {
+        let mut batch = slatedb::WriteBatch::new();
+        for (key, value) in chunk {
+            batch.put(key, value);
+        }
+        db.write(batch).await.expect("rewrite rows");
+    }
+}
+
+/// Build the backlog. `Backfilled` starts from a copy of the `Off` fixture,
+/// strips the enqueue times its rows record, and sweeps it; the other two
+/// enqueue the backlog with or without drain rows.
+async fn build_fixture(
+    root: &Path,
+    shape: IdShape,
+    drain_rows: DrainRows,
+    params: &Params,
+    built: &mut HashSet<String>,
+) {
+    let dir = fixture_dir(shape, drain_rows);
+    if fixture_is_current(root, &dir, drain_rows, params, built) {
+        return;
+    }
+    let path = root.join(&dir);
+    if drain_rows == DrainRows::Backfilled {
+        Box::pin(build_fixture(root, shape, DrainRows::Off, params, built)).await;
+        println!("fixture {dir}: sweeping drain rows");
+        copy_dir(&root.join(fixture_dir(shape, DrainRows::Off)), &path);
+        let shard = open_shard(
+            &dir,
+            local_store(root),
+            Phase::Build,
+            DrainRows::Off.config(),
+        )
+        .await;
+        shard.stop_grant_scanner();
+        strip_recorded_enqueue_times(&shard).await;
+        shard.close().await.expect("close fixture shard");
+
+        let started = Instant::now();
+        let shard = open_shard(&dir, local_store(root), Phase::Build, drain_rows.config()).await;
+        shard.stop_grant_scanner();
+        while !shard.drain_rows_readable() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        println!("  swept in {:.1?}", started.elapsed());
+        settle_lsm(&shard).await;
+        shard.close().await.expect("close fixture shard");
+        stamp_fixture(root, &dir, drain_rows, params, built);
+        return;
+    }
     std::fs::create_dir_all(&path).expect("create fixture dir");
 
-    println!("fixture {}: enqueueing {} jobs", shape.name(), params.jobs);
+    println!("fixture {dir}: enqueueing {} jobs", params.jobs);
     let started = Instant::now();
-    let shard = open_shard(&dir, local_store(root), Phase::Build).await;
+    let shard = open_shard(&dir, local_store(root), Phase::Build, drain_rows.config()).await;
+    if drain_rows == DrainRows::Native {
+        // An empty shard's sweep finds nothing; once it has run, the shard
+        // reads drain rows and the enqueues below write them.
+        while !shard.drain_rows_readable() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     // The backlog stays parked while it is built.
     shard.stop_grant_scanner();
 
@@ -449,15 +681,9 @@ async fn build_fixture(root: &Path, shape: IdShape, params: &Params) {
         .await;
     println!("  enqueued in {:.1?}", started.elapsed());
 
-    shard.db().flush().await.expect("flush fixture");
-    wait_for_compaction(&shard, "after enqueue").await;
-    shard
-        .submit_full_compaction()
-        .await
-        .expect("submit full compaction");
-    wait_for_compaction(&shard, "after full compaction").await;
+    settle_lsm(&shard).await;
     shard.close().await.expect("close fixture shard");
-    std::fs::write(&stamp_path, params.fixture_stamp()).expect("write fixture stamp");
+    stamp_fixture(root, &dir, drain_rows, params, built);
 }
 
 fn copy_dir(from: &Path, to: &Path) {
@@ -562,6 +788,7 @@ async fn wait_for_quiet(shard: &JobStoreShard, store: &ReadCounts) {
 
 struct RunResult {
     shape: IdShape,
+    drain_rows: DrainRows,
     drained: usize,
     elapsed: Duration,
     counters: Counters,
@@ -570,14 +797,15 @@ struct RunResult {
 async fn measure(
     root: &Path,
     shape: IdShape,
+    drain_rows: DrainRows,
     block_cache_bytes: u64,
     meta_cache_bytes: u64,
     params: &Params,
 ) -> RunResult {
-    let run_dir = format!("{}-run", shape.name());
+    let run_dir = format!("{}-run-{}", shape.name(), drain_rows.name());
     let run_path = root.join(&run_dir);
     let _ = std::fs::remove_dir_all(&run_path);
-    copy_dir(&root.join(fixture_dir(shape)), &run_path);
+    copy_dir(&root.join(fixture_dir(shape, drain_rows)), &run_path);
 
     let counts = Arc::new(ReadCounts::default());
     let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
@@ -591,8 +819,14 @@ async fn measure(
             block_cache_bytes,
             meta_cache_bytes,
         },
+        drain_rows.config(),
     )
     .await;
+    assert_eq!(
+        shard.drain_rows_readable(),
+        drain_rows != DrainRows::Off,
+        "fixture's drain row state"
+    );
 
     // Nothing is granted during the wait: the queue's holders are all held
     // by tasks no worker has dequeued yet.
@@ -638,6 +872,7 @@ async fn measure(
 
     RunResult {
         shape,
+        drain_rows,
         drained,
         elapsed,
         counters,
@@ -657,7 +892,7 @@ async fn probe(
     let run_dir = format!("{}-probe", shape.name());
     let run_path = root.join(&run_dir);
     let _ = std::fs::remove_dir_all(&run_path);
-    copy_dir(&root.join(fixture_dir(shape)), &run_path);
+    copy_dir(&root.join(fixture_dir(shape, DrainRows::Off)), &run_path);
     let counts = Arc::new(ReadCounts::default());
     let store: Arc<dyn ObjectStore> = Arc::new(CountingStore {
         inner: local_store(root),
@@ -670,6 +905,7 @@ async fn probe(
             block_cache_bytes,
             meta_cache_bytes,
         },
+        DrainRows::Off.config(),
     )
     .await;
     shard.stop_grant_scanner();
@@ -714,8 +950,9 @@ fn print_results(results: &[RunResult]) {
     println!();
     println!("Per dequeued job (reads over the drain / jobs dequeued):");
     println!(
-        "{:<8} {:>7} {:>8} {:>10} {:>9} {:>10} {:>9} {:>9} {:>9} {:>6} {:>6}",
+        "{:<8} {:<11} {:>7} {:>8} {:>10} {:>9} {:>10} {:>9} {:>9} {:>9} {:>6} {:>6}",
         "ids",
+        "drain rows",
         "jobs",
         "jobs/s",
         "block miss",
@@ -731,8 +968,9 @@ fn print_results(results: &[RunResult]) {
         let n = r.drained.max(1) as f64;
         let c = &r.counters;
         println!(
-            "{:<8} {:>7} {:>8.0} {:>10.2} {:>9.3} {:>10.3} {:>9.2} {:>9.1} {:>9.2} {:>6.2} {:>6.2}",
+            "{:<8} {:<11} {:>7} {:>8.0} {:>10.2} {:>9.3} {:>10.3} {:>9.2} {:>9.1} {:>9.2} {:>6.2} {:>6.2}",
             r.shape.name(),
+            r.drain_rows.name(),
             r.drained,
             r.drained as f64 / r.elapsed.as_secs_f64(),
             c.data_block_miss as f64 / n,
@@ -761,6 +999,11 @@ async fn main() {
         .split(',')
         .filter_map(IdShape::parse)
         .collect();
+    let drain_row_states: Vec<DrainRows> = std::env::var("BACKLOG_DRAIN_ROWS")
+        .unwrap_or_else(|_| "off,native,backfilled".to_string())
+        .split(',')
+        .filter_map(DrainRows::parse)
+        .collect();
     let block_cache_bytes = env_usize("BACKLOG_BLOCK_CACHE_BYTES", 1024 * 1024) as u64;
     let meta_cache_bytes = env_usize("BACKLOG_META_CACHE_BYTES", 2 * 1024 * 1024) as u64;
 
@@ -778,13 +1021,29 @@ async fn main() {
     );
 
     let mut results = Vec::new();
+    let mut built = HashSet::new();
     for shape in shapes {
-        build_fixture(&root, shape, &params).await;
+        build_fixture(&root, shape, DrainRows::Off, &params, &mut built).await;
         probe(&root, shape, block_cache_bytes, meta_cache_bytes, &params).await;
-        println!("run {}", shape.name());
-        let result = measure(&root, shape, block_cache_bytes, meta_cache_bytes, &params).await;
-        println!("  drained {} in {:.1?}", result.drained, result.elapsed);
-        results.push(result);
+        for &drain_rows in &drain_row_states {
+            // Ordered ids are the control for the layout without drain rows.
+            if shape == IdShape::Ordered && drain_rows != DrainRows::Off {
+                continue;
+            }
+            build_fixture(&root, shape, drain_rows, &params, &mut built).await;
+            println!("run {} / drain rows {}", shape.name(), drain_rows.name());
+            let result = measure(
+                &root,
+                shape,
+                drain_rows,
+                block_cache_bytes,
+                meta_cache_bytes,
+                &params,
+            )
+            .await;
+            println!("  drained {} in {:.1?}", result.drained, result.elapsed);
+            results.push(result);
+        }
     }
     print_results(&results);
 }
