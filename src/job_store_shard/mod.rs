@@ -4,6 +4,7 @@ mod cancel;
 mod cleanup;
 pub(crate) mod counters;
 mod dequeue;
+mod drain_rows;
 mod drop_tenant_holders;
 mod enqueue;
 mod expedite;
@@ -22,6 +23,7 @@ pub(crate) mod scan;
 
 pub use attempts::{ATTEMPT_POINT_READ_LIMIT, AttemptReadSource};
 pub use cleanup::{CleanupProgress, CleanupResult};
+pub use drain_rows::DrainRowsBackfillResult;
 pub use drop_tenant_holders::DropTenantStats;
 pub use listing_index_backfill::{
     ENQUEUE_TIME_INDEX_VERSION, ListingIndexBackfillResult, METADATA_ENQUEUE_TIME_INDEX_VERSION,
@@ -63,6 +65,7 @@ use crate::instrumented_db::InstrumentedDb;
 
 use crate::codec::CodecError;
 use crate::concurrency::{ConcurrencyManager, GrantScannerConfig};
+use crate::drain_rows::DrainRowWrites;
 use crate::gubernator::RateLimitClient;
 use crate::job::{JobStatus, JobStatusKind, JobView};
 use crate::job_attempt::JobAttemptView;
@@ -70,7 +73,7 @@ use crate::keys::{attempt_key, job_info_key, job_status_key};
 use crate::metrics::Metrics;
 #[cfg(feature = "server")]
 use crate::query::ShardQueryEngine;
-use crate::settings::{DatabaseConfig, EnqueueTimeIndexBackfillConfig};
+use crate::settings::{DatabaseConfig, DrainRowsConfig, EnqueueTimeIndexBackfillConfig};
 use crate::shard_range::ShardRange;
 use crate::storage::resolve_object_store;
 use crate::task::{LeasedRefreshTask, LeasedTask};
@@ -186,6 +189,10 @@ pub struct OpenShardOptions {
     /// Populated from `DatabaseConfig::enqueue_time_index_backfill`; the
     /// default leaves the sweep disabled.
     pub enqueue_time_index_backfill: EnqueueTimeIndexBackfillConfig,
+    /// Drain rows: whether this owner writes them and whether it sweeps and
+    /// reads them. Populated from `DatabaseConfig::drain_rows`; the default
+    /// leaves both off.
+    pub drain_rows: DrainRowsConfig,
 }
 
 /// A start delay in `[0, max_ms)` derived from the shard name (FNV-1a), so
@@ -364,6 +371,11 @@ pub struct JobStoreShard {
     /// for it to stop at a batch boundary before closing the database.
     pub(crate) enqueue_time_index_backfill_task:
         tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    /// Settings for drain rows and their sweep.
+    pub(crate) drain_rows_config: DrainRowsConfig,
+    /// The drain row sweep spawned at open, if any; `close` waits for it to
+    /// stop at a batch boundary before closing the database.
+    pub(crate) drain_rows_backfill_task: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Debug, Error)]
@@ -581,6 +593,7 @@ impl JobStoreShard {
                 broker_keyed_read_max_keys: cfg.broker_keyed_read_max_keys,
                 lease_reaper_full_scan_interval_ms: cfg.lease_reaper_full_scan_interval_ms,
                 enqueue_time_index_backfill: cfg.enqueue_time_index_backfill.clone(),
+                drain_rows: cfg.drain_rows.clone(),
             },
             range,
         )
@@ -636,6 +649,7 @@ impl JobStoreShard {
             broker_keyed_read_max_keys,
             lease_reaper_full_scan_interval_ms,
             enqueue_time_index_backfill,
+            drain_rows,
         } = options;
 
         // Wall-clock timer for the whole open, used to emit per-phase debug
@@ -787,6 +801,8 @@ impl JobStoreShard {
             enqueue_time_index_backfill,
             listing_index_version: AtomicU8::new(0),
             enqueue_time_index_backfill_task: tokio::sync::Mutex::new(None),
+            drain_rows_config: drain_rows,
+            drain_rows_backfill_task: tokio::sync::Mutex::new(None),
         });
 
         // The refresh index holds at most one row per floating queue with a
@@ -804,6 +820,7 @@ impl JobStoreShard {
         // listing paths, so it must reflect the persisted marker before the
         // shard serves anything.
         shard.load_listing_index_version().await?;
+        shard.load_drain_rows_state().await?;
 
         // Install the chain resumer before starting the grant scanner so the
         // scanner's first wake-up has a working callback for resuming limit
@@ -865,6 +882,10 @@ impl JobStoreShard {
         // Backfill the listing indexes for jobs that predate them. A no-op
         // unless enabled in the database config and below the target version.
         shard.spawn_listing_index_backfill();
+
+        // Sweep the shard's drain rows into a readable state. A no-op unless
+        // `drain_rows.read` is on and the shard has no completion marker.
+        shard.spawn_drain_rows_backfill();
 
         // Set the shard creation timestamp if this is the first time opening
         let created_at_started = std::time::Instant::now();
@@ -930,6 +951,18 @@ impl JobStoreShard {
         }
         *backfill_task = None;
         drop(backfill_task);
+        let mut drain_task = self.drain_rows_backfill_task.lock().await;
+        if let Some(task) = drain_task.as_mut()
+            && let Err(e) = task.await
+        {
+            tracing::warn!(
+                shard = %self.name,
+                error = %e,
+                "drain row sweep task did not stop cleanly"
+            );
+        }
+        *drain_task = None;
+        drop(drain_task);
 
         // If we have a local WAL with flush_on_close enabled, flush memtable to SSTs first
         if let Some(ref wal_config) = self.wal_close_config
@@ -2042,6 +2075,13 @@ impl JobStoreShard {
                 enqueue_time_ms,
                 id,
             ));
+            // Only a terminal job is deleted and a terminal job has no drain
+            // rows, so these clear rows an owner that did not write drain
+            // rows left behind.
+            if self.concurrency.drain_rows().writes() == DrainRowWrites::Maintain {
+                batch.delete(crate::keys::drain_status_key(tenant, enqueue_time_ms, id));
+                batch.delete(crate::keys::drain_info_key(tenant, enqueue_time_ms, id));
+            }
             match status.as_ref() {
                 Some(status) => batch.delete(idx_status_enqueue_time_key(
                     tenant,

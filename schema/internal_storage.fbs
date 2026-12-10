@@ -145,6 +145,10 @@ union TaskVariant {
 
 table Task {
   variant: TaskVariant;
+  // The enqueue time of the job this task belongs to, which locates the
+  // job's drain rows. Null on rows written without it and on tasks that
+  // belong to no job.
+  job_enqueue_time_ms: int64 = null;
 }
 
 // ============================================================
@@ -156,6 +160,9 @@ table LeaseRecord {
   task: TaskVariant;
   expiry_ms: int64;
   started_at_ms: int64;
+  // The enqueue time of the leased task's job, which locates the job's
+  // drain rows. Null on records written without it.
+  job_enqueue_time_ms: int64 = null;
 }
 
 // ============================================================
@@ -299,6 +306,9 @@ union ConcurrencyActionVariant {
 
 table ConcurrencyAction {
   variant: ConcurrencyActionVariant;
+  // The enqueue time of the job this request belongs to, which locates the
+  // job's drain rows. Null on rows written without it.
+  job_enqueue_time_ms: int64 = null;
 }
 
 // ============================================================

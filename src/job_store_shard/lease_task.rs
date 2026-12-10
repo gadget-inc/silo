@@ -8,7 +8,7 @@ use slatedb::IsolationLevel;
 use slatedb::config::WriteOptions;
 use uuid::Uuid;
 
-use crate::codec::{decode_task_validated, encode_attempt, encode_lease};
+use crate::codec::{decode_task_validated, encode_attempt, encode_lease_for_job};
 use crate::job::{JobStatusKind, JobView};
 use crate::job_attempt::{AttemptStatus, JobAttempt, JobAttemptView};
 use crate::job_store_shard::helpers::{
@@ -193,7 +193,7 @@ impl JobStoreShard {
             expiry_ms,
             started_at_ms: now_ms,
         };
-        let leased_value = encode_lease(&record);
+        let leased_value = encode_lease_for_job(&record, Some(job_view.enqueue_time_ms()));
         self.leases.expect_written(&new_task_id, expiry_ms);
         txn.put(&lease_key, &leased_value)?;
 

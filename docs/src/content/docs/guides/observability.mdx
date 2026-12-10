@@ -80,6 +80,7 @@ Leases represent tasks actively being processed by workers.
 | `silo_lease_reaper_tracked_leases` | Gauge | `shard` | Leases held in the reaper's in-memory index |
 | `silo_task_lease_overwrites_total` | Counter | `shard`, `task_group`, `source` | RunAttempt dispatches that found a still-live existing lease for the task id (double-dispatch detector, counted whether the dispatch overwrote or dropped); `source` is `stored` for a live lease found by the pre-write read and `batch` for a repeated task id within one dequeue iteration |
 | `silo_task_lease_duplicate_drops_total` | Counter | `shard`, `task_group`, `source` | Duplicate RunAttempt rows dropped at dispatch instead of delivered: a durably present row whose task id is live-leased by another worker, or a repeat within one dequeue iteration. Every drop also increments `silo_task_lease_overwrites_total` |
+| `silo_drain_row_reads_total` | Counter | `shard`, `row`, `source` | Reads by the grant scanner, dequeue and attempt completion that tried a job's [drain row](/silo/guides/internals#drain-rows). `row` is `status` or `info`; `source` is `drain_row` when the drain row answered and `job_id` when it was missing or declined and the row under the job id was read instead. Zero on a shard that does not read drain rows. |
 
 **Key insights:**
 - `silo_task_leases_active` shows in-flight work at any given moment

@@ -28,6 +28,8 @@ pub mod prefix {
     pub const IDX_ENQUEUE_TIME: u8 = 0x0D;
     pub const IDX_STATUS_ENQUEUE_TIME: u8 = 0x0E;
     pub const IDX_MOVED_START: u8 = 0x0F;
+    pub const DRAIN_STATUS: u8 = 0x10;
+    pub const DRAIN_INFO: u8 = 0x11;
     pub const COUNTER_TOTAL_JOBS: u8 = 0xF0;
     pub const COUNTER_COMPLETED_JOBS: u8 = 0xF1;
     pub const CLEANUP_PROGRESS: u8 = 0xF2;
@@ -38,8 +40,10 @@ pub mod prefix {
     pub const COUNTER_CONCURRENCY_REQUESTERS: u8 = 0xF7;
     pub const COUNTER_TENANT_STATUS: u8 = 0xF8;
     pub const HOLDER_RECONCILE_BARRIER: u8 = 0xF9;
+    pub const DRAIN_ROWS_BACKFILL_PROGRESS: u8 = 0xFA;
     pub const ENQUEUE_TIME_INDEX_BACKFILL_PROGRESS: u8 = 0xFB;
     pub const ENQUEUE_TIME_INDEX_BACKFILL_COMPLETE: u8 = 0xFC;
+    pub const DRAIN_ROWS_COMPLETE: u8 = 0xFD;
 }
 
 /// Encode a key with its namespace prefix.
@@ -512,6 +516,67 @@ pub fn moved_start_listed(status: &JobStatus, enqueue_time_ms: i64, now_ms: i64)
         None => enqueue_time_ms > now_ms,
         Some(next) => next.max(enqueue_time_ms) > now_ms,
     }
+}
+
+/// Order-preserving encoding of an enqueue time: ascending byte order of the
+/// result equals ascending `enqueue_time_ms`, negative values included.
+fn ordered_enqueue_time(enqueue_time_ms: i64) -> u64 {
+    (enqueue_time_ms as u64) ^ (1u64 << 63)
+}
+
+fn unordered_enqueue_time(ordered: u64) -> i64 {
+    (ordered ^ (1u64 << 63)) as i64
+}
+
+/// Drain row: a non-terminal job's status record, keyed by tenant, enqueue
+/// time ascending, then job id. The value is the same encoded `JobStatus`
+/// stored under [`job_status_key`].
+///
+/// A backlog drains in enqueue order, so the jobs granted, dequeued and
+/// completed one after another have adjacent drain rows. A reader that knows
+/// a job's enqueue time reads its status here instead of under the job id.
+/// The row exists while the job is Scheduled or Running.
+pub fn drain_status_key(tenant: &str, enqueue_time_ms: i64, job_id: &str) -> Vec<u8> {
+    encode_with_prefix(
+        prefix::DRAIN_STATUS,
+        &(tenant, ordered_enqueue_time(enqueue_time_ms), job_id),
+    )
+}
+
+/// Drain row: a non-terminal job's `JobInfo`, keyed like [`drain_status_key`].
+/// The value is the same encoded `JobInfo` stored under [`job_info_key`].
+pub fn drain_info_key(tenant: &str, enqueue_time_ms: i64, job_id: &str) -> Vec<u8> {
+    encode_with_prefix(
+        prefix::DRAIN_INFO,
+        &(tenant, ordered_enqueue_time(enqueue_time_ms), job_id),
+    )
+}
+
+/// Prefix covering every tenant's rows of one drain row family
+/// ([`prefix::DRAIN_STATUS`] or [`prefix::DRAIN_INFO`]).
+pub fn drain_rows_prefix(family: u8) -> Vec<u8> {
+    vec![family]
+}
+
+/// Parsed drain row key components, for either family.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDrainRowKey {
+    pub tenant: String,
+    pub enqueue_time_ms: i64,
+    pub job_id: String,
+}
+
+/// Parse a key of the given drain row family back to its components.
+pub fn parse_drain_row_key(family: u8, key: &[u8]) -> Option<ParsedDrainRowKey> {
+    if key.first() != Some(&family) {
+        return None;
+    }
+    let (tenant, ordered, job_id): (String, u64, String) = decode(&key[1..]).ok()?;
+    Some(ParsedDrainRowKey {
+        tenant,
+        enqueue_time_ms: unordered_enqueue_time(ordered),
+        job_id,
+    })
 }
 
 /// Index: jobs by metadata key/value (unsorted within key/value). The value
@@ -1154,6 +1219,17 @@ pub fn enqueue_time_index_backfill_progress_key() -> Vec<u8> {
 /// has completed on this shard.
 pub fn enqueue_time_index_backfill_complete_key() -> Vec<u8> {
     vec![prefix::ENQUEUE_TIME_INDEX_BACKFILL_COMPLETE]
+}
+
+/// Key for the drain row sweep's progress checkpoint.
+pub fn drain_rows_backfill_progress_key() -> Vec<u8> {
+    vec![prefix::DRAIN_ROWS_BACKFILL_PROGRESS]
+}
+
+/// Key for the marker recording that this shard's drain rows cover every
+/// non-terminal job and match the rows stored under the job id.
+pub fn drain_rows_complete_key() -> Vec<u8> {
+    vec![prefix::DRAIN_ROWS_COMPLETE]
 }
 
 /// Key the holder reconciler overwrites before its point reads. SlateDB

@@ -539,6 +539,7 @@ impl ShardFactory {
                         lease_reaper_full_scan_interval_ms: template
                             .lease_reaper_full_scan_interval_ms,
                         enqueue_time_index_backfill: template.enqueue_time_index_backfill.clone(),
+                        drain_rows: template.drain_rows.clone(),
                     },
                     range.clone(),
                 )
@@ -1587,6 +1588,7 @@ impl ShardFactory {
                 // A pre-commit open of a closed shard runs no background
                 // sweeps, like `counter_reconciliation_seconds` above.
                 enqueue_time_index_backfill: Default::default(),
+                drain_rows: Default::default(),
             },
             ShardRange::full(),
         )

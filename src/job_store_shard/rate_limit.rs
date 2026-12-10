@@ -35,6 +35,7 @@ impl JobStoreShard {
         retry_at_ms: i64,
         parent_epoch_ms: i64,
         task_group: &str,
+        job_enqueue_time_ms: Option<i64>,
     ) -> Result<Vec<u8>, JobStoreShardError> {
         // The retry's task_key keeps `retry_at_ms` as its start time (the broker
         // must dispatch it after the backoff). `handle_check_rate_limit`
@@ -67,6 +68,7 @@ impl JobStoreShard {
             attempt_number,
             task_key_epoch_ms,
             &retry_task,
+            job_enqueue_time_ms,
         )
     }
 

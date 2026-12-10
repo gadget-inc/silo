@@ -842,3 +842,55 @@ fn test_refresh_task_key_edge_strings_and_foreign_input() {
     assert!(parse_refresh_task_key(&job_info_key("t", "j")).is_none());
     assert!(parse_refresh_task_key(&task_key("g", 1, 0, "j", 1, 1)).is_none());
 }
+
+#[test]
+fn drain_row_keys_order_by_tenant_then_enqueue_time_asc_then_id() {
+    use silo::keys::{drain_info_key, drain_status_key};
+    // Oldest enqueue first, negative times included; ties broken by id.
+    type Row = (&'static str, i64, &'static str);
+    let expected: Vec<Row> = vec![
+        ("t", i64::MIN, "a"),
+        ("t", -2_000, "a"),
+        ("t", -1, "z"),
+        ("t", 0, "a"),
+        ("t", 0, "b"),
+        ("t", 1, "a"),
+        ("t", 5_000, "a"),
+        ("t", 5_000, "b"),
+        ("t", i64::MAX, "a"),
+        ("u", 0, "a"),
+    ];
+    type KeyFn = fn(&str, i64, &str) -> Vec<u8>;
+    let families: [KeyFn; 2] = [drain_status_key, drain_info_key];
+    for key_fn in families {
+        let mut keys: Vec<(Vec<u8>, Row)> = expected
+            .iter()
+            .map(|&(tenant, t, id)| (key_fn(tenant, t, id), (tenant, t, id)))
+            .collect();
+        keys.reverse();
+        keys.sort_by(|a, b| a.0.cmp(&b.0));
+        let sorted: Vec<Row> = keys.into_iter().map(|(_, e)| e).collect();
+        assert_eq!(
+            sorted, expected,
+            "key order must equal tenant, enqueue_time_ms ASC, id ASC"
+        );
+    }
+}
+
+#[test]
+fn drain_row_key_roundtrips_and_families_do_not_overlap() {
+    use silo::keys::{drain_info_key, drain_status_key, parse_drain_row_key, prefix};
+    for enqueue_time_ms in [i64::MIN, -1, 0, 1_700_000_000_000, i64::MAX] {
+        let status = drain_status_key("tenant", enqueue_time_ms, "job-1");
+        let info = drain_info_key("tenant", enqueue_time_ms, "job-1");
+        assert_ne!(status, info);
+        for (family, key) in [(prefix::DRAIN_STATUS, &status), (prefix::DRAIN_INFO, &info)] {
+            let parsed = parse_drain_row_key(family, key).expect("parse drain row key");
+            assert_eq!(parsed.tenant, "tenant");
+            assert_eq!(parsed.enqueue_time_ms, enqueue_time_ms);
+            assert_eq!(parsed.job_id, "job-1");
+        }
+        assert!(parse_drain_row_key(prefix::DRAIN_INFO, &status).is_none());
+        assert!(parse_drain_row_key(prefix::DRAIN_STATUS, &info).is_none());
+    }
+}

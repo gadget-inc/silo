@@ -10,7 +10,7 @@ use crate::coordination::SplitCleanupStatus;
 use crate::job_store_shard::helpers::{DbWriteBatcher, decode_job_status_owned};
 use crate::keys::{
     self, end_bound, parse_attempt_key, parse_concurrency_holder_key,
-    parse_concurrency_request_key, parse_concurrency_requester_counter_key,
+    parse_concurrency_request_key, parse_concurrency_requester_counter_key, parse_drain_row_key,
     parse_enqueue_time_index_key, parse_floating_limit_key, parse_job_cancelled_key,
     parse_job_info_key, parse_job_status_key, parse_metadata_index_key, parse_moved_start_key,
     parse_refresh_task_key, parse_status_enqueue_time_index_key, parse_status_time_index_key,
@@ -188,6 +188,16 @@ impl JobStoreShard {
             (
                 vec![prefix::IDX_MOVED_START],
                 Box::new(|key, _| parse_moved_start_key(key).map(|p| p.tenant)),
+            ),
+            // Drain status rows (0x10)
+            (
+                vec![prefix::DRAIN_STATUS],
+                Box::new(|key, _| parse_drain_row_key(prefix::DRAIN_STATUS, key).map(|p| p.tenant)),
+            ),
+            // Drain info rows (0x11)
+            (
+                vec![prefix::DRAIN_INFO],
+                Box::new(|key, _| parse_drain_row_key(prefix::DRAIN_INFO, key).map(|p| p.tenant)),
             ),
             // Concurrency requester counter keys (0xF7)
             (

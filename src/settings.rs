@@ -675,6 +675,10 @@ pub struct DatabaseTemplate {
     /// See `EnqueueTimeIndexBackfillConfig`; disabled by default.
     #[serde(default)]
     pub enqueue_time_index_backfill: EnqueueTimeIndexBackfillConfig,
+    /// Drain rows: enqueue-ordered copies of each non-terminal job's status
+    /// and info rows. See `DrainRowsConfig`; off by default.
+    #[serde(default)]
+    pub drain_rows: DrainRowsConfig,
     /// Optional SlateDB-specific settings for tuning database performance.
     /// If not specified, SlateDB defaults are used. When partially specified,
     /// unspecified fields use SlateDB defaults.
@@ -745,6 +749,7 @@ impl Default for DatabaseTemplate {
             periodic_full_compaction_slot_s: default_periodic_full_compaction_slot_s(),
             count_from_status_counters: default_count_from_status_counters(),
             enqueue_time_index_backfill: EnqueueTimeIndexBackfillConfig::default(),
+            drain_rows: DrainRowsConfig::default(),
             slatedb: None,
             memory_cache: None,
         }
@@ -1098,6 +1103,64 @@ pub struct EnqueueTimeIndexBackfillConfig {
     pub pause_ms: u64,
 }
 
+/// Drain rows: a copy of each non-terminal job's status and info rows keyed
+/// by enqueue time, which the grant scanner, dequeue and attempt completion
+/// read in place of the rows stored under the job id (see
+/// [`crate::drain_rows`]).
+///
+/// A drain row is only as good as its last writer: a shard owner that does
+/// not write them leaves the rows of every job it touches stale. The two
+/// settings are turned on in order across the whole cluster:
+///
+/// 1. `write` on every node. Each owner writes drain rows from then on;
+///    nothing reads them.
+/// 2. `read` on every node, once no node runs without `write`. Each shard
+///    sweeps once, writing the rows of jobs that predate `write` and
+///    deleting rows no live job backs, records a completion marker, and
+///    reads drain rows from then on.
+///
+/// A shard opened with `read` off deletes its marker and sweep checkpoint,
+/// so the next owner with `read` on sweeps again before it reads. Before
+/// running a binary or a setting that does not write drain rows, turn
+/// `read` off and reopen every shard.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct DrainRowsConfig {
+    /// When true, every status and job-info write also writes the job's
+    /// drain rows. Defaults to false.
+    #[serde(default)]
+    pub write: bool,
+    /// When true, a shard without a completion marker runs the sweep in the
+    /// background after opening, and a shard with one reads drain rows.
+    /// Implies `write`. Defaults to false.
+    #[serde(default)]
+    pub read: bool,
+    /// Rows the sweep examines per transaction. Defaults to 256.
+    #[serde(default = "default_enqueue_time_index_backfill_batch_size")]
+    pub batch_size: usize,
+    /// Pause between batches, in milliseconds, to keep the sweep from
+    /// crowding out foreground writes. Defaults to 10.
+    #[serde(default = "default_enqueue_time_index_backfill_pause_ms")]
+    pub pause_ms: u64,
+}
+
+impl DrainRowsConfig {
+    /// Whether this owner writes drain rows.
+    pub fn writes(&self) -> bool {
+        self.write || self.read
+    }
+}
+
+impl Default for DrainRowsConfig {
+    fn default() -> Self {
+        Self {
+            write: false,
+            read: false,
+            batch_size: default_enqueue_time_index_backfill_batch_size(),
+            pause_ms: default_enqueue_time_index_backfill_pause_ms(),
+        }
+    }
+}
+
 impl EnqueueTimeIndexBackfillConfig {
     /// The listing-index version the sweep drives a shard to.
     pub fn target_version(&self) -> u8 {
@@ -1290,6 +1353,10 @@ pub struct DatabaseConfig {
     /// See `EnqueueTimeIndexBackfillConfig`; disabled by default.
     #[serde(default)]
     pub enqueue_time_index_backfill: EnqueueTimeIndexBackfillConfig,
+    /// Drain rows: enqueue-ordered copies of each non-terminal job's status
+    /// and info rows. See `DrainRowsConfig`; off by default.
+    #[serde(default)]
+    pub drain_rows: DrainRowsConfig,
     /// Optional SlateDB-specific settings for tuning database performance.
     /// If not specified, SlateDB defaults are used. When partially specified,
     /// unspecified fields use SlateDB defaults.
@@ -1346,6 +1413,7 @@ impl Default for DatabaseConfig {
             terminal_job_expire_s: None,
             count_from_status_counters: default_count_from_status_counters(),
             enqueue_time_index_backfill: EnqueueTimeIndexBackfillConfig::default(),
+            drain_rows: DrainRowsConfig::default(),
             slatedb: None,
             memory_cache: None,
         }

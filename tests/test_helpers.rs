@@ -222,6 +222,7 @@ pub async fn open_temp_shard_with_reconcile_interval_ms(
             lease_reaper_full_scan_interval_ms:
                 silo::settings::DEFAULT_LEASE_REAPER_FULL_SCAN_INTERVAL_MS,
             enqueue_time_index_backfill: Default::default(),
+            drain_rows: Default::default(),
         },
         ShardRange::full(),
     )
@@ -282,6 +283,7 @@ pub async fn open_temp_shard_with_orphan_sweep(
             lease_reaper_full_scan_interval_ms:
                 silo::settings::DEFAULT_LEASE_REAPER_FULL_SCAN_INTERVAL_MS,
             enqueue_time_index_backfill: Default::default(),
+            drain_rows: Default::default(),
         },
         range,
     )
@@ -380,6 +382,7 @@ pub async fn open_temp_shard_with_grant_scanner_slatedb_and_reconcile_interval(
             lease_reaper_full_scan_interval_ms:
                 silo::settings::DEFAULT_LEASE_REAPER_FULL_SCAN_INTERVAL_MS,
             enqueue_time_index_backfill: Default::default(),
+            drain_rows: Default::default(),
         },
         ShardRange::full(),
     )

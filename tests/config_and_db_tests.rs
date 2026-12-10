@@ -1106,6 +1106,48 @@ orphan_holder_stale_ms = 0
 }
 
 #[silo::test]
+fn parse_toml_drain_rows_defaults_off() {
+    let toml_str = r#"
+[database]
+backend = "fs"
+path = "/tmp/silo-%shard%"
+"#;
+    let cfg: AppConfig = toml::from_str(toml_str).expect("parse TOML");
+    let drain_rows = &cfg.database.drain_rows;
+    assert!(!drain_rows.write, "drain rows are not written by default");
+    assert!(!drain_rows.read, "drain rows are not read by default");
+    assert!(!drain_rows.writes());
+    assert_eq!(drain_rows.batch_size, 256);
+    assert_eq!(drain_rows.pause_ms, 10);
+}
+
+#[silo::test]
+fn parse_toml_drain_rows_read_implies_write() {
+    let toml_str = r#"
+[database]
+backend = "fs"
+path = "/tmp/silo-%shard%"
+
+[database.drain_rows]
+read = true
+pause_ms = 0
+"#;
+    let cfg: AppConfig = toml::from_str(toml_str).expect("parse TOML");
+    let drain_rows = &cfg.database.drain_rows;
+    assert!(drain_rows.read);
+    assert!(!drain_rows.write);
+    assert!(
+        drain_rows.writes(),
+        "an owner that reads drain rows writes them"
+    );
+    assert_eq!(drain_rows.pause_ms, 0);
+    assert_eq!(
+        drain_rows.batch_size, 256,
+        "unspecified fields keep their defaults"
+    );
+}
+
+#[silo::test]
 fn parse_toml_enqueue_time_index_backfill_defaults_off() {
     let toml_str = r#"
 [database]

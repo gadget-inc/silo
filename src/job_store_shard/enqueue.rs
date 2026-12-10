@@ -7,6 +7,7 @@ use uuid::Uuid;
 
 use crate::codec::{encode_job_info, encode_job_status};
 use crate::concurrency::{ConcurrencyManager, RequestTicketOutcome};
+use crate::drain_rows::{DrainRow, DrainRowWrites};
 use crate::dst_events::{self, DstEvent};
 use crate::job::{JobInfo, JobStatus, JobStatusKind, JobView, Limit, ListingSegment};
 use crate::job_store_shard::JobStoreShard;
@@ -20,10 +21,10 @@ use crate::job_store_shard::helpers::{
     retry_on_txn_conflict,
 };
 use crate::keys::{
-    MetadataIndexValue, StatusEnqueueTimeIndexValue, idx_enqueue_time_key, idx_metadata_key,
-    idx_moved_start_key, idx_status_enqueue_time_key, idx_status_time_key, job_info_key,
-    job_status_key, moved_start_candidate, moved_start_listed, status_index_timestamp,
-    tenant_status_counter_key,
+    MetadataIndexValue, StatusEnqueueTimeIndexValue, drain_info_key, drain_status_key,
+    idx_enqueue_time_key, idx_metadata_key, idx_moved_start_key, idx_status_enqueue_time_key,
+    idx_status_time_key, job_info_key, job_status_key, moved_start_candidate, moved_start_listed,
+    status_index_timestamp, tenant_status_counter_key,
 };
 use crate::metrics::FloatingWaiterProbeResult;
 use crate::request_floor::RequestRowWrite;
@@ -201,6 +202,10 @@ pub(crate) struct LimitTaskParams<'a> {
     /// `handle_request_ticket` (dequeue.rs).
     pub task_key_epoch_ms: i64,
     pub now_ms: i64,
+    /// The job's enqueue time, recorded on every task and request row the
+    /// chain writes so their readers can locate the job's drain rows. `None`
+    /// when the caller does not know it.
+    pub job_enqueue_time_ms: Option<i64>,
     pub held_queues: Vec<String>,
     pub task_group: &'a str,
     /// When true, skip try_reserve and always go through the request queue.
@@ -643,7 +648,14 @@ impl JobStoreShard {
         job_status.priority = Some(job.priority);
         let job_status_kind = job_status.kind;
 
+        let drain_writes = self.concurrency.drain_rows().writes();
         writer.put(job_info_key(tenant, job_id), &job_value)?;
+        if drain_writes == DrainRowWrites::Maintain {
+            writer.put(
+                drain_info_key(tenant, job.enqueue_time_ms, job_id),
+                &job_value,
+            )?;
+        }
         writer.put(idx_enqueue_time_key(tenant, start_at_ms, job_id), [])?;
 
         // Maintain metadata secondary index
@@ -653,7 +665,13 @@ impl JobStoreShard {
             writer.put(&mkey, &metadata_value)?;
         }
 
-        Self::write_job_status_with_index_and_metadata(writer, tenant, job_id, job_status)?;
+        Self::write_job_status_with_index_and_metadata(
+            writer,
+            tenant,
+            job_id,
+            job_status,
+            drain_writes,
+        )?;
 
         let written_task = self
             .enqueue_limit_task_at_index_into(
@@ -681,6 +699,7 @@ impl JobStoreShard {
                     scheduled_at_ms: effective_start_at_ms,
                     task_key_epoch_ms: now_ms,
                     now_ms,
+                    job_enqueue_time_ms: Some(job.enqueue_time_ms),
                     held_queues: Vec::new(),
                     task_group,
                     skip_try_reserve: false,
@@ -822,6 +841,7 @@ impl JobStoreShard {
             scheduled_at_ms,
             task_key_epoch_ms,
             now_ms,
+            job_enqueue_time_ms,
             held_queues,
             task_group,
             skip_try_reserve,
@@ -873,6 +893,7 @@ impl JobStoreShard {
                     attempt_number,
                     task_key_epoch_ms,
                     &run_task,
+                    job_enqueue_time_ms,
                 )?;
                 return Ok(Some(WrittenTask {
                     key,
@@ -904,6 +925,7 @@ impl JobStoreShard {
                             current_index as u32,
                             &current_held_queues,
                             limits,
+                            job_enqueue_time_ms,
                         )
                         .await?;
 
@@ -988,6 +1010,7 @@ impl JobStoreShard {
                             current_index as u32,
                             &current_held_queues,
                             limits,
+                            job_enqueue_time_ms,
                         )
                         .await?;
 
@@ -1091,6 +1114,7 @@ impl JobStoreShard {
                         attempt_number,
                         task_key_epoch_ms,
                         &task,
+                        job_enqueue_time_ms,
                     )?;
                     return Ok(Some(WrittenTask {
                         key,
@@ -1162,6 +1186,7 @@ impl JobStoreShard {
                 new_status,
                 expire_ts,
                 job_metric_info,
+                None,
             )
             .await?;
         Ok(written.background_action_transition)
@@ -1169,6 +1194,13 @@ impl JobStoreShard {
 
     /// [`Self::set_job_status_with_index_opts`], also reporting the attempt
     /// bound of the record it wrote.
+    ///
+    /// `job_enqueue_time_ms` is the job's enqueue time when the caller knows
+    /// it without a `JobView`, from the task or lease row it is processing.
+    /// With it (or `job_metric_info`) the previous status, and the `JobInfo`
+    /// when it is needed, are read from the job's drain rows when those are
+    /// readable.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn replace_job_status<W: WriteBatcher>(
         &self,
         writer: &mut W,
@@ -1177,9 +1209,21 @@ impl JobStoreShard {
         mut new_status: JobStatus,
         expire_ts: Option<i64>,
         job_metric_info: Option<&JobView>,
+        job_enqueue_time_ms: Option<i64>,
     ) -> Result<JobStatusWrite, JobStoreShardError> {
+        let drain_rows = self.concurrency.drain_rows();
+        let job_enqueue_time_ms =
+            job_enqueue_time_ms.or(job_metric_info.map(JobView::enqueue_time_ms));
         // Delete old index entries if present
-        let old_status = if let Some(old_raw) = writer.get(&job_status_key(tenant, job_id)).await? {
+        let old_raw = self
+            .get_drain_first(
+                writer,
+                DrainRow::Status,
+                drain_rows.status_key(tenant, job_id, job_enqueue_time_ms),
+                &job_status_key(tenant, job_id),
+            )
+            .await?;
+        let old_status = if let Some(old_raw) = old_raw {
             let old = decode_job_status_owned(&old_raw)?;
             let old_ts = status_index_timestamp(&old);
             let old_time = idx_status_time_key(tenant, old.kind.as_str(), old_ts, job_id);
@@ -1222,11 +1266,21 @@ impl JobStoreShard {
         let loaded_view = if job_metric_info.is_none()
             && (needs_background_action_counters || job_fields_from_old.is_none())
         {
-            writer
-                .get(&job_info_key(tenant, job_id))
-                .await?
-                .map(|raw| JobView::new(raw).map_err(|e| JobStoreShardError::Codec(e.to_string())))
-                .transpose()?
+            // A job that was not terminal has a drain info row; a terminal
+            // one has none, so its info is read under the job id directly.
+            let info_enqueue_time_ms = old_status
+                .as_ref()
+                .filter(|old| !old.is_terminal())
+                .and_then(|old| old.enqueue_time_ms.or(job_enqueue_time_ms));
+            self.get_drain_first(
+                writer,
+                DrainRow::Info,
+                drain_rows.info_key(tenant, job_id, info_enqueue_time_ms),
+                &job_info_key(tenant, job_id),
+            )
+            .await?
+            .map(|raw| JobView::new(raw).map_err(|e| JobStoreShardError::Codec(e.to_string())))
+            .transpose()?
         } else {
             None
         };
@@ -1284,7 +1338,12 @@ impl JobStoreShard {
 
         let highest_attempt = new_status.highest_attempt();
         if let Err(e) = Self::write_job_status_with_index_opts_and_metadata(
-            writer, tenant, job_id, new_status, expire_ts,
+            writer,
+            tenant,
+            job_id,
+            new_status,
+            expire_ts,
+            drain_rows.writes(),
         ) {
             if let Some((task_group, metadata)) = derived_metric_info.as_ref() {
                 self.rollback_background_action_queue_counter_transition(
@@ -1305,18 +1364,31 @@ impl JobStoreShard {
         tenant: &str,
         job_id: &str,
         new_status: JobStatus,
+        drain_writes: DrainRowWrites,
     ) -> Result<(), JobStoreShardError> {
         Self::write_job_status_with_index_opts_and_metadata(
-            writer, tenant, job_id, new_status, None,
+            writer,
+            tenant,
+            job_id,
+            new_status,
+            None,
+            drain_writes,
         )
     }
 
+    /// Write the status record, its index entries and its drain row.
+    ///
+    /// With `drain_writes` set, a non-terminal status is also written to the
+    /// job's drain status row, and a terminal one deletes both of the job's
+    /// drain rows: drain rows exist for non-terminal jobs only. A status
+    /// without the job's enqueue time has no drain row to write.
     pub(crate) fn write_job_status_with_index_opts_and_metadata<W: WriteBatcher>(
         writer: &mut W,
         tenant: &str,
         job_id: &str,
         new_status: JobStatus,
         expire_ts: Option<i64>,
+        drain_writes: DrainRowWrites,
     ) -> Result<(), JobStoreShardError> {
         // Write new status value
         let job_status_value = encode_job_status(&new_status);
@@ -1324,6 +1396,17 @@ impl JobStoreShard {
         match expire_ts {
             Some(ts) => writer.put_with_expire(&status_key, &job_status_value, ts)?,
             None => writer.put(&status_key, &job_status_value)?,
+        }
+        if drain_writes == DrainRowWrites::Maintain
+            && let Some(enqueue_time_ms) = new_status.enqueue_time_ms
+        {
+            let drain_key = drain_status_key(tenant, enqueue_time_ms, job_id);
+            if new_status.is_terminal() {
+                writer.delete(&drain_key)?;
+                writer.delete(drain_info_key(tenant, enqueue_time_ms, job_id))?;
+            } else {
+                writer.put(&drain_key, &job_status_value)?;
+            }
         }
 
         // Insert new index entries
@@ -1378,6 +1461,9 @@ impl JobStoreShard {
     /// When a resumed chain deliberately writes at a fresh task-key timestamp
     /// to dodge broker tombstones, this keeps those operations able to find
     /// the task without falling back to a broad task scan.
+    ///
+    /// `job_enqueue_time_ms` is the job's enqueue time when the chain row
+    /// recorded it; with it the status is read from the job's drain row.
     pub(crate) async fn retarget_scheduled_task_key<W: WriteBatcher>(
         &self,
         writer: &mut W,
@@ -1385,8 +1471,19 @@ impl JobStoreShard {
         job_id: &str,
         attempt_number: u32,
         task_key_start_ms: i64,
+        job_enqueue_time_ms: Option<i64>,
     ) -> Result<Option<BackgroundActionMetricTransition>, JobStoreShardError> {
-        let Some(old_raw) = writer.get(&job_status_key(tenant, job_id)).await? else {
+        let old_raw = self
+            .get_drain_first(
+                writer,
+                DrainRow::Status,
+                self.concurrency
+                    .drain_rows()
+                    .status_key(tenant, job_id, job_enqueue_time_ms),
+                &job_status_key(tenant, job_id),
+            )
+            .await?;
+        let Some(old_raw) = old_raw else {
             return Ok(None);
         };
         let old = decode_job_status_owned(&old_raw)?;
@@ -1406,7 +1503,17 @@ impl JobStoreShard {
         // No JobView is loaded on the retarget path (Scheduled→Scheduled is
         // not a gauge-relevant transition either), so let the helper's
         // fallback handle the rare case where the predicate ever does fire.
-        self.set_job_status_with_index(writer, tenant, job_id, new_status, None)
-            .await
+        let written = self
+            .replace_job_status(
+                writer,
+                tenant,
+                job_id,
+                new_status,
+                None,
+                None,
+                job_enqueue_time_ms,
+            )
+            .await?;
+        Ok(written.background_action_transition)
     }
 }

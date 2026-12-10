@@ -57,8 +57,9 @@ use crate::job_store_shard::helpers::{WriteBatcher, live_terminal_row_exists};
 
 use crate::codec::{
     DecodedFloatingLimitState, decode_concurrency_action, decode_floating_limit_state,
-    encode_concurrency_action, encode_holder, encode_task,
+    encode_concurrency_action_for_job, encode_holder, encode_task_for_job,
 };
+use crate::drain_rows::{DrainReadSource, DrainRow, DrainRowsGate, drain_row_time};
 use crate::dst_events::{self, DstEvent};
 use crate::job::{ConcurrencyLimit, JobStatus, JobStatusKind, JobView, Limit};
 use crate::job_store_shard::helpers::decode_job_status_owned;
@@ -123,6 +124,9 @@ pub struct ResumeChainParams {
     pub held_queues: Vec<String>,
     pub task_group: String,
     pub limits: Vec<Limit>,
+    /// The job's enqueue time, when the request row recorded it. Carried
+    /// onto every row the resumed chain writes.
+    pub job_enqueue_time_ms: Option<i64>,
     /// The scanner's `now_ms`, threaded through verbatim so the resumer's
     /// `task_key(now_ms, …)` writes can't disagree with the `granted_at_ms`
     /// the scanner just wrote into the same batch.
@@ -1359,6 +1363,9 @@ pub struct ConcurrencyManager {
     /// Where each queue's request rows are read from. See
     /// [`crate::request_floor`].
     request_floors: Arc<RequestFloors>,
+    /// The shard's drain row state. The scanner validates a waiter against
+    /// its job's drain status row when this says the rows are readable.
+    drain_rows: Arc<DrainRowsGate>,
     /// Test-only: receives the trace of every read of a queue's request
     /// rows.
     request_read_observer_for_test: Mutex<Option<RequestReadObserver>>,
@@ -1478,6 +1485,7 @@ impl ConcurrencyManager {
             drift_pass: Mutex::new(DriftPass::default()),
             request_row_locks: Arc::new(RequestRowLocks::default()),
             request_floors,
+            drain_rows: Arc::new(DrainRowsGate::default()),
             request_read_observer_for_test: Mutex::new(None),
             requester_counts: Arc::new(DashMap::new()),
             requester_count_reuse_factor: scanner.requester_count_reuse_factor,
@@ -1700,6 +1708,7 @@ impl ConcurrencyManager {
         held_queues: &[String],
         task_id: &str,
         all_limits: &[Limit],
+        job_enqueue_time_ms: Option<i64>,
     ) -> Result<RequestRowWrite, ConcurrencyError> {
         let request_key = append_request_edits(
             self.priority_ordered_requests,
@@ -1716,6 +1725,7 @@ impl ConcurrencyManager {
             held_queues,
             task_id,
             all_limits,
+            job_enqueue_time_ms,
         )?;
         let prefix_len = concurrency_request_prefix(tenant, queue).len();
         Ok(self.request_floors.note_write(prefix_len, request_key))
@@ -1838,6 +1848,18 @@ impl ConcurrencyManager {
 
     fn grant_scan_hook_for_test(&self) -> Option<GrantScanHook> {
         self.grant_scan_hook_for_test.lock().unwrap().clone()
+    }
+
+    fn record_drain_status_read(&self, source: DrainReadSource) {
+        if let Some(ref m) = self.metrics {
+            m.record_drain_row_read(&self.shard, DrainRow::Status, source);
+        }
+    }
+
+    /// The shard's drain row state, shared with the shard that owns this
+    /// manager.
+    pub fn drain_rows(&self) -> &Arc<DrainRowsGate> {
+        &self.drain_rows
     }
 
     pub fn counts(&self) -> &ConcurrencyCounts {
@@ -2162,6 +2184,9 @@ impl ConcurrencyManager {
         // Full limits list for the job. Persisted on the deferred request so
         // the chain can resume without re-fetching JobInfo.
         all_limits: &[Limit],
+        // The job's enqueue time, recorded on the request or ticket row so
+        // its reader can locate the job's drain rows.
+        job_enqueue_time_ms: Option<i64>,
     ) -> Result<Option<RequestTicketOutcome>, ConcurrencyError> {
         // Only gate on the first limit (if any)
         let Some(limit) = limits.first() else {
@@ -2249,6 +2274,7 @@ impl ConcurrencyManager {
                 held_queues,
                 task_id,
                 all_limits,
+                job_enqueue_time_ms,
             )?;
             Ok(Some(RequestTicketOutcome::TicketRequested {
                 queue: queue.clone(),
@@ -2280,7 +2306,7 @@ impl ConcurrencyManager {
                 held_queues: held_queues.to_vec(),
                 limits: all_limits.to_vec(),
             };
-            let ticket_value = encode_task(&ticket);
+            let ticket_value = encode_task_for_job(&ticket, job_enqueue_time_ms);
             let ticket_key = task_key(
                 task_group,
                 scheduled_at_ms,
@@ -3201,6 +3227,10 @@ impl ConcurrencyManager {
             /// for a request row read from the invocation's snapshot, so such
             /// a candidate has its request row re-read before it is reserved.
             status_changed_at_ms: Option<i64>,
+            /// The job's enqueue time, when the request row recorded it:
+            /// where the job's drain rows are, and carried onto the rows the
+            /// resumed chain writes.
+            job_enqueue_time_ms: Option<i64>,
         }
 
         let mut max_concurrency: Option<(usize, ConcurrencyLimitType)> = None;
@@ -3458,6 +3488,7 @@ impl ConcurrencyManager {
                     limits,
                     status_start_ms: None,
                     status_changed_at_ms: None,
+                    job_enqueue_time_ms: a.job_enqueue_time_ms(),
                 });
             }
 
@@ -3559,15 +3590,51 @@ impl ConcurrencyManager {
             // `buffered` (not `buffer_unordered`) keeps results in scanned-order
             // for the zip below. Keys are materialized owned to avoid borrowing
             // `scanned` across await points (needed for HRTB on the async closure).
+            //
+            // A waiter whose request row recorded its job's enqueue time is
+            // validated against the job's drain status row: consecutive
+            // waiters are consecutive enqueues, so those rows are adjacent,
+            // where the rows under the job ids are scattered. Only a drain
+            // row that validates the request is taken at its word. A missing
+            // one, or one that would make the request stale, is settled by
+            // the row under the job id, so no request is deleted on the
+            // drain row's say-so.
             let status_keys: Vec<_> = scanned
                 .iter()
-                .map(|c| job_status_key(tenant, &c.job_id))
+                .map(|c| {
+                    (
+                        self.drain_rows.status_key(
+                            tenant,
+                            &c.job_id,
+                            drain_row_time(
+                                c.job_enqueue_time_ms,
+                                c.attempt_number,
+                                c.start_time_ms,
+                            ),
+                        ),
+                        job_status_key(tenant, &c.job_id),
+                        c.attempt_number,
+                    )
+                })
                 .collect();
-            let status_results: Vec<_> = futures::stream::iter(
-                status_keys
-                    .into_iter()
-                    .map(|key| async move { db.get(&key).await }),
-            )
+            let status_results: Vec<_> = futures::stream::iter(status_keys.into_iter().map(
+                |(drain_key, key, attempt_number)| async move {
+                    let Some(drain_key) = drain_key else {
+                        return db.get(&key).await;
+                    };
+                    if let Ok(Some(raw)) = db.get(&drain_key).await
+                        && decode_job_status_owned(&raw).is_ok_and(|status| {
+                            status.kind == JobStatusKind::Scheduled
+                                && status.current_attempt == Some(attempt_number)
+                        })
+                    {
+                        self.record_drain_status_read(DrainReadSource::DrainRow);
+                        return Ok(Some(raw));
+                    }
+                    self.record_drain_status_read(DrainReadSource::JobId);
+                    db.get(&key).await
+                },
+            ))
             .buffered(self.grant_scanner_buffer_size)
             .collect()
             .await;
@@ -3596,6 +3663,11 @@ impl ConcurrencyManager {
                         Ok(status) => {
                             req.status_start_ms = status.next_attempt_starts_after_ms;
                             req.status_changed_at_ms = Some(status.changed_at_ms);
+                            // The status record knows the job's enqueue time
+                            // even when the request row does not, so the rows
+                            // the resumed chain writes record it.
+                            req.job_enqueue_time_ms =
+                                status.enqueue_time_ms.or(req.job_enqueue_time_ms);
                             true
                         }
                         Err(_) => {
@@ -3952,6 +4024,7 @@ impl ConcurrencyManager {
                     held_queues: new_held,
                     task_group: req.task_group.clone(),
                     limits: req.limits.clone(),
+                    job_enqueue_time_ms: req.job_enqueue_time_ms,
                     now_ms: chunk_now,
                     read_cache: read_cache.clone(),
                 };
@@ -4325,6 +4398,7 @@ fn append_request_edits<W: WriteBatcher>(
     held_queues: &[String],
     task_id: &str,
     all_limits: &[Limit],
+    job_enqueue_time_ms: Option<i64>,
 ) -> Result<Vec<u8>, ConcurrencyError> {
     let action = ConcurrencyAction::EnqueueTask {
         start_time_ms,
@@ -4338,7 +4412,7 @@ fn append_request_edits<W: WriteBatcher>(
         task_id: task_id.to_string(),
         limits: all_limits.to_vec(),
     };
-    let action_val = encode_concurrency_action(&action);
+    let action_val = encode_concurrency_action_for_job(&action, job_enqueue_time_ms);
     let suffix = format!("{:08x}", rand::random::<u32>());
     let request_key = if priority_ordered {
         concurrency_request_key
