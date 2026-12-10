@@ -98,12 +98,7 @@ async fn concurrency_shared_across_task_groups() {
         .expect("report alpha success");
 
     // Now dequeue from beta - should get the job
-    let tasks3 = shard
-        .dequeue("w2", "beta", 1)
-        .await
-        .expect("deq beta after")
-        .tasks;
-    assert_eq!(tasks3.len(), 1, "beta job should now be runnable");
+    let tasks3 = dequeue_tasks_until(&shard, "w2", "beta", 1).await;
     assert_eq!(tasks3[0].job().id(), j2);
 }
 

@@ -308,6 +308,12 @@ async fn check_rate_limit_max_retries_releases_held_queues() {
     // Baseline enqueue gives us a real `job_info` row so the dequeue handler's
     // job lookup succeeds and we exercise the rate-limit branch (not the
     // separate missing-job_info early return).
+    //
+    // The job goes to a task group of its own, so `task_group` has no broker
+    // until the dequeue below. The planted task row is not announced to a
+    // broker: one that already exists can scan between the key being built
+    // and its row being written, and then leaves the row below its scan
+    // floor. A broker's first scan reads its whole range.
     let job_id = shard
         .enqueue(
             tenant,
@@ -318,7 +324,7 @@ async fn check_rate_limit_max_retries_releases_held_queues() {
             test_helpers::msgpack_payload(&serde_json::json!({"baseline": true})),
             vec![],
             None,
-            task_group,
+            "baseline",
         )
         .await
         .expect("enqueue baseline");
@@ -389,20 +395,20 @@ async fn check_rate_limit_max_retries_releases_held_queues() {
         "holder must exist before dequeue"
     );
 
-    // The broker may already have buffered the baseline RunAttempt before we
-    // planted the CheckRateLimit, so loop until either the holder is released
-    // or we run out of attempts.
-    for _ in 0..20 {
-        let _ = shard.dequeue("w1", task_group, 4).await.expect("dequeue");
-        if count_concurrency_holders(shard.db()).await == 0 {
-            break;
-        }
-        tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
-    }
+    // The broker buffers the planted task on a background scan, so dequeue
+    // until the holder is released.
+    let holders = poll_until(
+        || async {
+            let _ = shard.dequeue("w1", task_group, 4).await.expect("dequeue");
+            count_concurrency_holders(shard.db()).await
+        },
+        |n| *n == 0,
+        30_000,
+    )
+    .await;
 
     assert_eq!(
-        count_concurrency_holders(shard.db()).await,
-        0,
+        holders, 0,
         "max-retries early return must release held concurrency holders \
          (regression for dequeue.rs handle_check_rate_limit)"
     );
@@ -659,8 +665,7 @@ async fn floating_concurrency_steady_state_zero_holders_after_full_cycle() {
             .expect("enqueue");
     }
 
-    let leased = shard.dequeue("w1", "default", 3).await.expect("deq").tasks;
-    assert_eq!(leased.len(), 3);
+    let leased = dequeue_tasks_until(&shard, "w1", "default", 3).await;
     assert_eq!(count_concurrency_holders(shard.db()).await, 3);
 
     // Succeed one explicitly.
@@ -987,12 +992,7 @@ async fn steady_state_zero_holders_under_mixed_workload() {
             .await
             .expect("enqueue success");
     }
-    let success_tasks = shard
-        .dequeue("w-success", "default", n_success as usize)
-        .await
-        .expect("dequeue success")
-        .tasks;
-    assert_eq!(success_tasks.len(), n_success);
+    let success_tasks = dequeue_tasks_until(&shard, "w-success", "default", n_success).await;
     for t in &success_tasks {
         shard
             .report_attempt_outcome(
@@ -1032,17 +1032,17 @@ async fn steady_state_zero_holders_under_mixed_workload() {
             .await
             .expect("enqueue fail");
     }
-    // Drain through both attempts (initial + 1 retry).
-    for _ in 0..3 {
+    // Drain through both attempts (initial + 1 retry). A retry's task is
+    // written once its first attempt has failed, so each round leases what is
+    // ready and fails it.
+    let mut failed_attempts = 0;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while failed_attempts < 2 * n_fail {
         let tasks = shard
             .dequeue("w-fail", "default", 16)
             .await
             .expect("dq fail")
             .tasks;
-        if tasks.is_empty() {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            continue;
-        }
         for t in &tasks {
             shard
                 .report_attempt_outcome(
@@ -1054,8 +1054,15 @@ async fn steady_state_zero_holders_under_mixed_workload() {
                 )
                 .await
                 .expect("error outcome");
+            failed_attempts += 1;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        if tasks.is_empty() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out failing both attempts of every job; failed {failed_attempts}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     // ----- 3) Cancel-before-grant: enqueue 5 jobs on a cap=1 queue. j0 takes
@@ -1099,12 +1106,8 @@ async fn steady_state_zero_holders_under_mixed_workload() {
             .await
             .expect("cancel-pre deferred");
     }
-    let pre_tasks = shard
-        .dequeue("w-pre", "default", 5)
+    let pre_run = dequeue_tasks_until(&shard, "w-pre", "default", 1)
         .await
-        .expect("dq cancel-pre");
-    let pre_run = pre_tasks
-        .tasks
         .into_iter()
         .find(|t| t.job().id() == pre_ids[0])
         .expect("j0 should be leasable after deferred siblings are cancelled");
@@ -1141,12 +1144,7 @@ async fn steady_state_zero_holders_under_mixed_workload() {
             .expect("enqueue cancel-post");
         post_ids.push(id);
     }
-    let post_tasks = shard
-        .dequeue("w-post", "default", 3)
-        .await
-        .expect("dq cancel-post")
-        .tasks;
-    assert_eq!(post_tasks.len(), 3);
+    let post_tasks = dequeue_tasks_until(&shard, "w-post", "default", 3).await;
     for (id, t) in post_ids.iter().zip(post_tasks.iter()) {
         shard.cancel_job(tenant, id).await.expect("cancel-post");
         // Worker acks the cancellation outcome (Running → Cancelled).
@@ -1178,12 +1176,7 @@ async fn steady_state_zero_holders_under_mixed_workload() {
             .await
             .expect("enqueue reap");
     }
-    let reap_tasks = shard
-        .dequeue("w-reap", "default", 4)
-        .await
-        .expect("dq reap")
-        .tasks;
-    assert_eq!(reap_tasks.len(), 4);
+    dequeue_tasks_until(&shard, "w-reap", "default", 4).await;
     expire_all_leases(&shard).await;
     let reaped = shard.reap_expired_leases().await.expect("reap");
     assert!(
@@ -1606,67 +1599,85 @@ async fn dropped_dequeue_future_skips_inmemory_holder_release_and_wedges_queue()
     let queue = "wedge-q";
     let task_group = "default";
 
-    // Enqueue a Concurrency(max=1) job: holder granted at enqueue (in-memory +
-    // durable), and a RunAttempt carrying held_queues=[queue] is written.
-    let job_id = shard
-        .enqueue(
-            tenant,
-            None,
-            10u8,
-            now_ms(),
-            None,
-            test_helpers::msgpack_payload(&serde_json::json!({"j": 1})),
-            vec![conc_limit(queue, 1)],
-            None,
-            task_group,
-        )
-        .await
-        .expect("enqueue");
-
-    assert_eq!(
-        count_concurrency_holders(shard.db()).await,
-        1,
-        "durable holder at enqueue"
-    );
-    assert_eq!(
-        shard.concurrency_holder_count(tenant, queue),
-        1,
-        "in-memory holder at enqueue"
-    );
-
-    // The job_info row disappears before the worker dequeues (migration / cleanup
-    // race / partial restore). `handle_run_attempt` will take the missing-job
-    // branch: delete the task AND the held concurrency holder in the batch, then
-    // (post-commit) `atomic_release` the in-memory slot.
-    {
-        let mut batch = slatedb::WriteBatch::new();
-        batch.delete(&job_info_key(tenant, &job_id));
-        shard.db().write(batch).await.expect("delete job_info");
-        shard.db().flush().await.expect("flush");
-    }
-
-    // Wait for the scanner to buffer the RunAttempt.
-    let buffered = poll_until(|| async { shard.broker_buffer_len() }, |n| *n >= 1, 5_000).await;
-    assert!(buffered >= 1, "scanner should buffer the RunAttempt");
-
-    // Drive the real dequeue future to the commit, then cancel it there.
+    // Cancel a real dequeue future at its commit.
     //
-    // We poll with `yield_now` (which does NOT advance the paused clock), so the
-    // 10ms flush timer never fires and the `write_with_options` await stays
-    // pending — the future parks exactly at the commit with the batch already
-    // applied to the WAL. Dropping there is the overloaded-worker RPC cancel.
-    {
+    // The commit applies its batch, which deletes the holder's row, and then
+    // waits for the next flush: the row reads as gone while the
+    // `write_with_options` await is still pending. Dropping there is the
+    // overloaded-worker RPC cancel. A flush that lands before the row is seen
+    // gone lets the dequeue complete instead, which leaves the queue empty,
+    // and the scenario is set up again.
+    let mut cancelled_at_commit = false;
+    for _ in 0..20 {
+        // Enqueue a Concurrency(max=1) job: holder granted at enqueue
+        // (in-memory + durable), and a RunAttempt carrying
+        // held_queues=[queue] is written.
+        let job_id = shard
+            .enqueue(
+                tenant,
+                None,
+                10u8,
+                now_ms(),
+                None,
+                test_helpers::msgpack_payload(&serde_json::json!({"j": 1})),
+                vec![conc_limit(queue, 1)],
+                None,
+                task_group,
+            )
+            .await
+            .expect("enqueue");
+
+        assert_eq!(
+            count_concurrency_holders(shard.db()).await,
+            1,
+            "durable holder at enqueue"
+        );
+        assert_eq!(
+            shard.concurrency_holder_count(tenant, queue),
+            1,
+            "in-memory holder at enqueue"
+        );
+
+        // The job_info row disappears before the worker dequeues (migration /
+        // cleanup race / partial restore). `handle_run_attempt` will take the
+        // missing-job branch: delete the task AND the held concurrency holder
+        // in the batch, then (post-commit) `atomic_release` the in-memory slot.
+        {
+            let mut batch = slatedb::WriteBatch::new();
+            batch.delete(&job_info_key(tenant, &job_id));
+            shard.db().write(batch).await.expect("delete job_info");
+            shard.db().flush().await.expect("flush");
+        }
+
+        // Wait for the scanner to buffer the RunAttempt.
+        let buffered = poll_until(|| async { shard.broker_buffer_len() }, |n| *n >= 1, 5_000).await;
+        assert!(buffered >= 1, "scanner should buffer the RunAttempt");
+
         let mut fut = Box::pin(shard.dequeue("w-overloaded", task_group, 1));
-        for _ in 0..500 {
-            let polled = futures::poll!(fut.as_mut());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let completed = loop {
+            if futures::poll!(fut.as_mut()).is_ready() {
+                break true;
+            }
+            if count_concurrency_holders(shard.db()).await == 0 {
+                break false;
+            }
             assert!(
-                polled.is_pending(),
-                "dequeue completed before we could cancel it at the commit"
+                std::time::Instant::now() < deadline,
+                "dequeue never reached its commit"
             );
             tokio::task::yield_now().await;
+        };
+        drop(fut); // at the commit await, the post-commit atomic_release never runs
+        if !completed {
+            cancelled_at_commit = true;
+            break;
         }
-        drop(fut); // cancel at the commit await; the post-commit atomic_release never runs
     }
+    assert!(
+        cancelled_at_commit,
+        "dequeue completed every time before it could be cancelled at the commit"
+    );
 
     // Let the flush land the buffered batch (durable holder delete).
     let durable = poll_until(
@@ -2362,16 +2373,16 @@ async fn orphan_sweep_recovers_queue_wedged_by_stale_holders() {
     let tenant = "-";
     let queue = "wedged-q";
 
+    // One batch, so that a sweep pass sees all six holders or none. A pass
+    // that saw only some would purge those a pass ahead of the rest.
+    let mut batch = slatedb::WriteBatch::new();
     for i in 0..6 {
-        shard
-            .db()
-            .put(
-                &concurrency_holder_key(tenant, queue, &format!("leaked-{i}")),
-                &stale_holder_without_owner(),
-            )
-            .await
-            .expect("plant leaked holder");
+        batch.put(
+            concurrency_holder_key(tenant, queue, &format!("leaked-{i}")),
+            stale_holder_without_owner(),
+        );
     }
+    shard.db().write(batch).await.expect("plant leaked holders");
     shard.db().flush().await.expect("flush");
     assert_eq!(
         count_concurrency_holders(shard.db()).await,
@@ -2420,7 +2431,16 @@ async fn orphan_sweep_recovers_queue_wedged_by_stale_holders() {
     assert_eq!(tasks[0].attempt().job_id(), "wedged-job");
     assert_eq!(count_concurrency_requests(shard.db()).await, 0);
     assert_eq!(count_concurrency_holders(shard.db()).await, 1);
-    assert_eq!(shard.concurrency_holder_count(tenant, queue), 1);
+    // The sweep releases the purged holders from memory one at a time once
+    // their rows are deleted, and the requester is granted as soon as one
+    // slot is free.
+    let in_memory = poll_until(
+        || async { shard.concurrency_holder_count(tenant, queue) },
+        |n| *n == 1,
+        10_000,
+    )
+    .await;
+    assert_eq!(in_memory, 1);
 }
 
 /// Full-range variant of `open_temp_shard_for_sweep_hook_in_range`.

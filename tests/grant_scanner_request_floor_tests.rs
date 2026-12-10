@@ -98,18 +98,22 @@ impl Pass {
 
 impl Harness {
     /// Open a shard with the background grant scanner stopped, so the
-    /// passes a test runs are the only ones.
+    /// passes a test runs are the only ones, and with a periodic reconcile
+    /// tick too far apart to fire during a test: its sweep drops the floor
+    /// of an idle queue once the floor is old enough to be rebuilt.
     async fn open(config: GrantScannerConfig) -> Self {
         // These tests commit tens of thousands of times, each waiting for
         // the next flush.
-        let (tmp, shard, metrics) = open_temp_shard_with_grant_scanner_config_and_slatedb(
-            config,
-            slatedb::config::Settings {
-                flush_interval: Some(Duration::from_millis(1)),
-                ..Default::default()
-            },
-        )
-        .await;
+        let (tmp, shard, metrics) =
+            open_temp_shard_with_grant_scanner_slatedb_and_reconcile_interval(
+                config,
+                slatedb::config::Settings {
+                    flush_interval: Some(Duration::from_millis(1)),
+                    ..Default::default()
+                },
+                Duration::from_secs(3600),
+            )
+            .await;
         shard.stop_grant_scanner();
         let traces: Arc<Mutex<Vec<RequestReadTrace>>> = Arc::default();
         let sink = Arc::clone(&traces);
@@ -855,7 +859,8 @@ async fn a_row_committed_during_a_pass_is_granted_by_the_next(priority_ordered: 
 /// read; one that never commits is dropped after its grace period and not
 /// read again.
 async fn a_noted_key_waits_for_its_write_to_settle(priority_ordered: bool) {
-    let grace_ms = 200;
+    // Long enough for a job to complete and a pass to run inside it.
+    let grace_ms = 3_000;
     let harness = Harness::open(GrantScannerConfig {
         request_write_abandon_grace_ms: grace_ms,
         ..config(priority_ordered)
