@@ -319,6 +319,28 @@ pub async fn open_temp_shard_with_grant_scanner_config_and_slatedb(
     std::sync::Arc<JobStoreShard>,
     silo::metrics::Metrics,
 ) {
+    open_temp_shard_with_grant_scanner_slatedb_and_reconcile_interval(
+        grant_scanner,
+        slatedb_settings,
+        Duration::from_millis(silo::settings::DEFAULT_CONCURRENCY_RECONCILE_INTERVAL_MS),
+    )
+    .await
+}
+
+/// Open a temp shard with a custom grant scanner config, SlateDB settings
+/// and concurrency reconcile interval (and metrics), for tests that run
+/// every grant pass themselves and need the periodic reconcile tick to stay
+/// out of the state they assert on.
+#[allow(dead_code)]
+pub async fn open_temp_shard_with_grant_scanner_slatedb_and_reconcile_interval(
+    grant_scanner: silo::concurrency::GrantScannerConfig,
+    slatedb_settings: slatedb::config::Settings,
+    concurrency_reconcile_interval: Duration,
+) -> (
+    tempfile::TempDir,
+    std::sync::Arc<JobStoreShard>,
+    silo::metrics::Metrics,
+) {
     let metrics = silo::metrics::init().expect("init metrics");
     let rate_limiter = MockGubernatorClient::new_arc();
     let tmp = tempfile::tempdir().unwrap();
@@ -335,9 +357,7 @@ pub async fn open_temp_shard_with_grant_scanner_config_and_slatedb(
             memory_cache: None,
             rate_limiter,
             metrics: Some(metrics.clone()),
-            concurrency_reconcile_interval: Duration::from_millis(
-                silo::settings::DEFAULT_CONCURRENCY_RECONCILE_INTERVAL_MS,
-            ),
+            concurrency_reconcile_interval,
             counter_reconciliation_seconds: None,
             hydrate_all_at_startup: false,
             grant_scanner,

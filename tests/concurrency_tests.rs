@@ -1166,8 +1166,7 @@ async fn concurrency_request_priority_ordering() {
         .expect("report1");
 
     // Dequeue next task -> should be job 3
-    let t2_vec = shard.dequeue("w", "default", 1).await.expect("deq2").tasks;
-    assert_eq!(t2_vec.len(), 1);
+    let t2_vec = dequeue_tasks_until(&shard, "w", "default", 1).await;
     // Note: We can't directly check job ID from task without more scanning,
     // but we verify via process of elimination
     let t2_jid = t2_vec[0].job().id();
@@ -1184,8 +1183,7 @@ async fn concurrency_request_priority_ordering() {
         .await
         .expect("report2");
 
-    let t3_vec = shard.dequeue("w", "default", 1).await.expect("deq3").tasks;
-    assert_eq!(t3_vec.len(), 1);
+    let t3_vec = dequeue_tasks_until(&shard, "w", "default", 1).await;
     assert_eq!(t3_vec[0].job().id(), j2, "low priority job comes last");
 }
 
@@ -1248,8 +1246,7 @@ async fn concurrency_permanent_failure_releases_holder() {
         .expect("report");
 
     // Job 2 should now be granted
-    let t2_vec = shard.dequeue("w", "default", 1).await.expect("deq2").tasks;
-    assert_eq!(t2_vec.len(), 1, "job 2 should be granted after failure");
+    let t2_vec = dequeue_tasks_until(&shard, "w", "default", 1).await;
 
     // Complete job 2
     shard
@@ -1460,7 +1457,8 @@ async fn concurrency_future_request_granted_after_time_passes() {
 async fn cannot_delete_job_with_future_request_ticket() {
     let (_tmp, shard) = open_temp_shard().await;
     let now = now_ms();
-    let future = now + 200;
+    // Far enough ahead that job 2 is still future-dated when it is enqueued.
+    let future = now + 60_000;
     let queue = "delete-future-q".to_string();
 
     // Job 1 occupies the slot
@@ -1616,8 +1614,7 @@ async fn cannot_delete_job_with_pending_request() {
         .expect("report1");
 
     // Job 2 should now be granted
-    let t2_vec = shard.dequeue("w", "default", 1).await.expect("deq2").tasks;
-    assert_eq!(t2_vec.len(), 1);
+    let t2_vec = dequeue_tasks_until(&shard, "w", "default", 1).await;
 
     // Attempt to delete while running - should still fail
     let err2 = shard
@@ -1837,8 +1834,7 @@ async fn concurrency_no_overgrant_with_lazy_hydration() {
     }
 
     // Dequeue both jobs
-    let tasks1 = shard1.dequeue("w1", "default", 2).await.expect("deq").tasks;
-    assert_eq!(tasks1.len(), 2, "should get 2 tasks");
+    dequeue_tasks_until(&shard1, "w1", "default", 2).await;
 
     // Close shard without completing jobs (holders remain in DB)
     shard1.close().await.expect("close shard1");
@@ -2258,12 +2254,15 @@ async fn at_capacity_ticket_converts_to_deferred_request() {
         let t1_id = tasks[0].attempt().task_id().to_string();
 
         // Job 2: future-scheduled on the same queue → persisted RequestTicket.
+        // The start time is taken here so that it is still ahead when the
+        // enqueue reads the clock.
+        let job2_start_at = now_ms() + 1_000;
         let job2 = shard
             .enqueue(
                 "-",
                 Some("convert-job-2".to_string()),
                 10u8,
-                now + 500,
+                job2_start_at,
                 None,
                 payload.clone(),
                 limits.clone(),
@@ -2286,7 +2285,8 @@ async fn at_capacity_ticket_converts_to_deferred_request() {
         // Let the start time pass, then dequeue: the broker claims the
         // ticket, try_reserve fails (job1 holds the slot), and the ticket is
         // converted. The dequeue returns nothing leasable.
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let until_start_ms = (job2_start_at + 100 - now_ms()).max(0) as u64;
+        tokio::time::sleep(std::time::Duration::from_millis(until_start_ms)).await;
         let converted = poll_until(
             || async {
                 let r = shard.dequeue("w", "default", 1).await.expect("deq2");
